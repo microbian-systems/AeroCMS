@@ -169,6 +169,7 @@ public class IdentityModule : AeroWebModule, IConfigureAeroDB
         services.AddScoped<IExternalMemberIssuanceService, ExternalMemberIssuanceService>();
         services.AddScoped<IValidator<CreateLocalExternalMemberInvitationRequest>, CreateLocalExternalMemberInvitationRequestValidator>();
         services.AddScoped<IValidator<ActivateLocalExternalMemberInvitationRequest>, ActivateLocalExternalMemberInvitationRequestValidator>();
+        services.AddScoped<IValidator<ConfirmLocalExternalMemberInvitationRequest>, ConfirmLocalExternalMemberInvitationRequestValidator>();
         services.AddScoped<IValidator<LoginLocalExternalMemberRequest>, LoginLocalExternalMemberRequestValidator>();
         services.AddScoped<IValidator<ResetLocalExternalMemberPasswordRequest>, ResetLocalExternalMemberPasswordRequestValidator>();
         services.AddScoped<IValidator<IssueLocalExternalMemberPasswordResetRequest>, IssueLocalExternalMemberPasswordResetRequestValidator>();

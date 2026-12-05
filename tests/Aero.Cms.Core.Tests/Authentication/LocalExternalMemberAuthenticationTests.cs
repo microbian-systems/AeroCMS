@@ -24,6 +24,158 @@ public sealed class LocalExternalMemberAuthenticationTests
     private const string Password = "correct horse battery staple";
 
     [Test]
+    public async Task Invitation_credential_confirmation_creates_a_new_identity_without_issuing_a_session()
+    {
+        await using var setup = await CreateSetupAsync();
+        var invitation = Ok(await setup.Local.CreateInvitationAsync(LocalInvitation(setup)));
+        setup.Listener.Reset();
+
+        var result = await setup.Local.ConfirmInvitationCredentialsAsync(
+            InvitationConfirmation(invitation.Handle));
+
+        var receipt = Ok(result);
+        await Assert.That(setup.Listener.SaveCalls).IsEqualTo(1);
+        await Assert.That(receipt.ExternalMemberId).IsGreaterThan(0);
+        await Assert.That(receipt.ExternalIdentityLinkId).IsGreaterThan(0);
+        await Assert.That(await setup.Harness.Session.Query<ExternalMemberSession>().ToListAsync()).IsEmpty();
+        var persisted = await setup.Harness.Session.LoadAsync<ExternalMemberInvitation>(HandleId(invitation.Handle));
+        await Assert.That(persisted!.ConsumedByExternalMemberId).IsEqualTo(receipt.ExternalMemberId);
+    }
+
+    [Test]
+    public async Task Invitation_credential_confirmation_consumes_the_exact_invitation_for_an_existing_member_without_a_session()
+    {
+        await using var setup = await CreateSetupAsync();
+        var original = Ok(await setup.Local.CreateInvitationAsync(LocalInvitation(setup)));
+        var activated = Ok(await setup.Local.ActivateInvitationAsync(Activation(original.Handle)));
+        var invitation = Ok(await setup.Local.CreateInvitationAsync(LocalInvitation(setup)));
+        var sessionsBefore = (await setup.Harness.Session.Query<ExternalMemberSession>().ToListAsync()).Count;
+
+        var receipt = Ok(await setup.Local.ConfirmInvitationCredentialsAsync(
+            InvitationConfirmation(invitation.Handle)));
+
+        await Assert.That(receipt.ExternalMemberId).IsEqualTo(activated.ExternalMemberId);
+        await Assert.That((await setup.Harness.Session.Query<ExternalMemberSession>().ToListAsync()).Count)
+            .IsEqualTo(sessionsBefore);
+        await Assert.That((await setup.Harness.Session.LoadAsync<ExternalMemberInvitation>(HandleId(invitation.Handle)))!.ConsumedAt)
+            .IsNotNull();
+    }
+
+    [Test]
+    public async Task Invitation_credential_confirmation_rejects_wrong_password_and_preserves_the_invitation()
+    {
+        await using var setup = await CreateSetupAsync();
+        var original = Ok(await setup.Local.CreateInvitationAsync(LocalInvitation(setup)));
+        _ = Ok(await setup.Local.ActivateInvitationAsync(Activation(original.Handle)));
+        var invitation = Ok(await setup.Local.CreateInvitationAsync(LocalInvitation(setup)));
+
+        var result = await setup.Local.ConfirmInvitationCredentialsAsync(
+            InvitationConfirmation(invitation.Handle, password: "definitely-wrong"));
+
+        await Assert.That(result).IsTypeOf<Result<LocalExternalMemberConfirmationReceipt, AeroError>.Failure>();
+        await Assert.That((await setup.Harness.Session.LoadAsync<ExternalMemberInvitation>(HandleId(invitation.Handle)))!.ConsumedAt)
+            .IsNull();
+    }
+
+    [Test]
+    public async Task Invitation_credential_confirmation_rehashes_an_existing_credential_without_issuing_a_session()
+    {
+        await using var setup = await CreateSetupAsync();
+        var original = Ok(await setup.Local.CreateInvitationAsync(LocalInvitation(setup)));
+        _ = Ok(await setup.Local.ActivateInvitationAsync(Activation(original.Handle)));
+        var credential = await setup.Harness.Session.Query<ExternalMemberLocalCredential>()
+            .FirstOrDefaultAsync(value => value.TenantId == TenantId && value.NormalizedEmail == "shopper@example.com");
+        var legacyHasher = new PasswordHasher<ExternalMemberLocalCredential>(Microsoft.Extensions.Options.Options.Create(
+            new PasswordHasherOptions { CompatibilityMode = PasswordHasherCompatibilityMode.IdentityV2 }));
+        credential!.PasswordHash = legacyHasher.HashPassword(credential, Password);
+        setup.Harness.Session.Store(credential);
+        await setup.Harness.Session.SaveChangesAsync();
+        var legacyHash = credential.PasswordHash;
+        var invitation = Ok(await setup.Local.CreateInvitationAsync(LocalInvitation(setup)));
+        var sessionsBefore = (await setup.Harness.Session.Query<ExternalMemberSession>().ToListAsync()).Count;
+
+        var receipt = Ok(await setup.Local.ConfirmInvitationCredentialsAsync(InvitationConfirmation(invitation.Handle)));
+        await using var verification = await setup.Harness.OpenSessionAsync();
+        var persisted = await verification.LoadAsync<ExternalMemberLocalCredential>(credential.Id);
+
+        await Assert.That(receipt.ExternalMemberId).IsEqualTo(credential.ExternalMemberId);
+        await Assert.That(persisted!.PasswordHash).IsNotEqualTo(legacyHash);
+        await Assert.That((await verification.Query<ExternalMemberSession>().ToListAsync()).Count).IsEqualTo(sessionsBefore);
+    }
+
+    [Test]
+    public async Task Invitation_credential_confirmation_replays_only_the_exact_consumed_invitation_without_a_session()
+    {
+        await using var setup = await CreateSetupAsync();
+        var expired = Ok(await setup.Local.CreateInvitationAsync(new(TenantId, SiteId, AuthorityId, Email,
+            setup.Time.GetUtcNow().AddMinutes(1))));
+        setup.Time.Advance(TimeSpan.FromMinutes(2));
+        var expiredResult = await setup.Local.ConfirmInvitationCredentialsAsync(InvitationConfirmation(expired.Handle));
+
+        setup.Time.Advance(TimeSpan.FromMinutes(-2));
+        var used = Ok(await setup.Local.CreateInvitationAsync(LocalInvitation(setup)));
+        _ = Ok(await setup.Local.ConfirmInvitationCredentialsAsync(InvitationConfirmation(used.Handle)));
+        var usedResult = await setup.Local.ConfirmInvitationCredentialsAsync(InvitationConfirmation(used.Handle));
+
+        var foreign = Ok(await setup.Local.CreateInvitationAsync(LocalInvitation(setup)));
+        var foreignResult = await setup.Local.ConfirmInvitationCredentialsAsync(
+            new(TenantId + 1, SiteId, foreign.Handle, Email, Password, "Shopper"));
+
+        var disabled = Ok(await setup.Local.CreateInvitationAsync(new(TenantId, SiteId, AuthorityId, "other@example.com",
+            setup.Time.GetUtcNow().AddHours(1))));
+        var authority = await setup.Harness.Session.LoadAsync<ExternalMemberLocalAuthority>(AuthorityId);
+        authority!.IsActive = false;
+        setup.Harness.Session.Store(authority);
+        await setup.Harness.Session.SaveChangesAsync();
+        var disabledResult = await setup.Local.ConfirmInvitationCredentialsAsync(
+            new(TenantId, SiteId, disabled.Handle, "other@example.com", Password, "Other"));
+
+        await Assert.That(expiredResult).IsTypeOf<Result<LocalExternalMemberConfirmationReceipt, AeroError>.Failure>();
+        _ = Ok(usedResult);
+        await Assert.That(foreignResult).IsTypeOf<Result<LocalExternalMemberConfirmationReceipt, AeroError>.Failure>();
+        await Assert.That(disabledResult).IsTypeOf<Result<LocalExternalMemberConfirmationReceipt, AeroError>.Failure>();
+        await Assert.That(await setup.Harness.Session.Query<ExternalMemberSession>().ToListAsync()).IsEmpty();
+    }
+
+    [Test]
+    public async Task Invitation_credential_confirmation_cancellation_rolls_back_the_new_identity_and_invitation_consumption()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var participant = new CancellingCreationParticipant(cancellation);
+        await using var setup = await CreateSetupAsync(memberCreationCoordinator: CreationCoordinator(required: true, participant));
+        var invitation = Ok(await setup.Local.CreateInvitationAsync(LocalInvitation(setup)));
+
+        var result = await setup.Local.ConfirmInvitationCredentialsAsync(InvitationConfirmation(invitation.Handle), cancellation.Token);
+        await setup.Harness.Session.SaveChangesAsync();
+        await using var verification = await setup.Harness.OpenSessionAsync();
+
+        await Assert.That(result).IsTypeOf<Result<LocalExternalMemberConfirmationReceipt, AeroError>.Failure>();
+        await Assert.That(((Result<LocalExternalMemberConfirmationReceipt, AeroError>.Failure)result).Error)
+            .IsTypeOf<AeroError.Cancelled>();
+        await Assert.That(await verification.Query<ExternalMember>().ToListAsync()).IsEmpty();
+        await Assert.That((await verification.LoadAsync<ExternalMemberInvitation>(HandleId(invitation.Handle)))!.ConsumedAt).IsNull();
+        await Assert.That(await verification.LoadAsync<ExternalMemberSession>(participant.MarkerSessionId)).IsNull();
+    }
+
+    [Test]
+    public async Task Invitation_credential_confirmation_commit_failure_rolls_back_new_identity_and_invitation_consumption()
+    {
+        await using var setup = await CreateSetupAsync();
+        var invitation = Ok(await setup.Local.CreateInvitationAsync(LocalInvitation(setup)));
+        setup.Listener.Exception = new InvalidOperationException("commit failed");
+
+        var result = await setup.Local.ConfirmInvitationCredentialsAsync(InvitationConfirmation(invitation.Handle));
+        setup.Listener.Exception = null;
+        await setup.Harness.Session.SaveChangesAsync();
+        await using var verification = await setup.Harness.OpenSessionAsync();
+
+        await Assert.That(result).IsTypeOf<Result<LocalExternalMemberConfirmationReceipt, AeroError>.Failure>();
+        await Assert.That(await verification.Query<ExternalMember>().ToListAsync()).IsEmpty();
+        await Assert.That((await verification.LoadAsync<ExternalMemberInvitation>(HandleId(invitation.Handle)))!.ConsumedAt).IsNull();
+        await Assert.That(await verification.Query<ExternalMemberSession>().ToListAsync()).IsEmpty();
+    }
+
+    [Test]
     public async Task Activation_commits_hash_only_local_identity_graph_once()
     {
         await using var setup = await CreateSetupAsync();
@@ -445,7 +597,8 @@ public sealed class LocalExternalMemberAuthenticationTests
     {
         var listener = new CommitFaultListener();
         var time = new MutableTimeProvider(new DateTimeOffset(2026, 7, 22, 12, 0, 0, TimeSpan.Zero));
-        var harness = new SableTestHarness().WithSchema<SitesModel>(SchemaMode.Flexible)
+        // SitesModel includes generated nested fields declared FLEXIBLE; SurrealDB permits those only on SCHEMAFULL tables.
+        var harness = new SableTestHarness().WithSchema<SitesModel>(SchemaMode.Strict)
             .WithConfiguration(options => { new IdentityModule().Configure(options); options.Listeners.Add(listener); });
         await harness.InitializeAsync();
         harness.Session.Store(new SitesModel { Id = SiteId, TenantId = TenantId, Name = "Store", IsEnabled = true });
@@ -474,6 +627,7 @@ public sealed class LocalExternalMemberAuthenticationTests
         ExternalMemberCreationCoordinator? memberCreationCoordinator = null) =>
         new(session, new CreateLocalExternalMemberInvitationRequestValidator(time),
             new ActivateLocalExternalMemberInvitationRequestValidator(),
+            new ConfirmLocalExternalMemberInvitationRequestValidator(),
             new LoginLocalExternalMemberRequestValidator(),
             new ResetLocalExternalMemberPasswordRequestValidator(),
             new IssueLocalExternalMemberPasswordResetRequestValidator(time),
@@ -493,6 +647,10 @@ public sealed class LocalExternalMemberAuthenticationTests
 
     private static ActivateLocalExternalMemberInvitationRequest Activation(string handle) =>
         new(TenantId, SiteId, handle, Email, Password, "Shopper", "/shop/account");
+
+    private static ConfirmLocalExternalMemberInvitationRequest InvitationConfirmation(
+        string handle, string? password = null) =>
+        new(TenantId, SiteId, handle, Email, password ?? Password, "Shopper");
 
     private static T Ok<T>(Result<T, AeroError> result) => result is Result<T, AeroError>.Ok(var value)
         ? value : throw new InvalidOperationException($"Expected success but received {((Result<T, AeroError>.Failure)result).Error}.");

@@ -2,7 +2,7 @@ using Aero.Core.Data;
 using AeroDB.Sable;
 
 namespace Aero.Cms.Core.Entities;
-public enum ExternalMemberCustomerRole { GeneralUser = 0, PowerUser = 1, CustomerAdmin = 2 }
+public enum ExternalMemberCustomerRole { GeneralUser = 0, PowerUser = 1, CustomerAdmin = 2, SuperUser = 3 }
 
 /// <summary>Grants a local external member storefront access to one site within one tenant.</summary>
 public sealed class ExternalMemberSiteAssignment : SableDocument, IAuditable, IVersioned

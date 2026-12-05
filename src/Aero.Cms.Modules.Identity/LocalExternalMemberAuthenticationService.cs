@@ -18,6 +18,7 @@ public sealed class LocalExternalMemberAuthenticationService(
     IDocumentSession session,
     IValidator<CreateLocalExternalMemberInvitationRequest> invitationValidator,
     IValidator<ActivateLocalExternalMemberInvitationRequest> activationValidator,
+    IValidator<ConfirmLocalExternalMemberInvitationRequest> confirmationValidator,
     IValidator<LoginLocalExternalMemberRequest> loginValidator,
     IValidator<ResetLocalExternalMemberPasswordRequest> resetValidator,
     IValidator<IssueLocalExternalMemberPasswordResetRequest> issueResetValidator,
@@ -232,6 +233,54 @@ public sealed class LocalExternalMemberAuthenticationService(
         catch { session.ClearChanges(); return DatabaseFailure<ExternalMemberIssuanceReceipt>("Local membership could not be activated."); }
     }
 
+    public async Task<Result<LocalExternalMemberConfirmationReceipt, AeroError>> ConfirmInvitationCredentialsAsync(
+        ConfirmLocalExternalMemberInvitationRequest request, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var validation = await confirmationValidator.ValidateAsync(request, cancellationToken);
+            if (!validation.IsValid || !TryParseHandle(request.InvitationHandle, out var invitationId, out var secret))
+                return AuthenticationFailure<LocalExternalMemberConfirmationReceipt>();
+
+            var now = timeProvider.GetUtcNow();
+            var normalizedEmail = NormalizeEmail(request.Email);
+            var invitation = await session.LoadAsync<ExternalMemberInvitation>(invitationId, cancellationToken);
+            var site = await session.LoadAsync<SitesModel>(request.SiteId, cancellationToken);
+            var authority = invitation?.LocalAuthorityId is > 0
+                ? await session.LoadAsync<ExternalMemberLocalAuthority>(invitation.LocalAuthorityId.Value, cancellationToken)
+                : null;
+            if (invitation is null || invitation.TenantId != request.TenantId || invitation.SiteId != request.SiteId ||
+                invitation.OrganizationBindingId is not null || invitation.LocalAuthorityId is null ||
+                !string.Equals(invitation.Provider, LocalExternalMemberAuthentication.Provider, StringComparison.Ordinal) ||
+                invitation.RevokedAt is not null || invitation.ExpiresAt <= now ||
+                (invitation.ConsumedAt is null) != (invitation.ConsumedByExternalMemberId is null) ||
+                !string.Equals(invitation.NormalizedEmail, normalizedEmail, StringComparison.Ordinal) ||
+                !VerifySecret(secret, invitation.TokenDigest) || authority is not { IsActive: true } ||
+                authority.TenantId != request.TenantId || site is not { IsEnabled: true } || site.TenantId != request.TenantId)
+                return AuthenticationFailure<LocalExternalMemberConfirmationReceipt>();
+
+            var credentials = await session.Query<ExternalMemberLocalCredential>()
+                .Where(value => value.TenantId == request.TenantId && value.NormalizedEmail == normalizedEmail)
+                .ToListAsync(cancellationToken);
+            var credential = credentials.Count == 1 ? credentials[0] : null;
+            if (credential is null)
+                return invitation.ConsumedAt is null
+                    ? await ConfirmNewMemberAsync(request, invitation, authority, now, normalizedEmail, cancellationToken)
+                    : AuthenticationFailure<LocalExternalMemberConfirmationReceipt>();
+
+            return await ConfirmExistingMemberAsync(
+                request, invitation, authority, credential, now, invitation.ConsumedAt is not null, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        { session.ClearChanges(); return Cancelled<LocalExternalMemberConfirmationReceipt>(); }
+        catch (ConcurrencyException)
+        { session.ClearChanges(); return Conflict<LocalExternalMemberConfirmationReceipt>(); }
+        catch (Exception exception) when (IsUniqueConflict(exception))
+        { session.ClearChanges(); return Conflict<LocalExternalMemberConfirmationReceipt>(); }
+        catch
+        { session.ClearChanges(); return DatabaseFailure<LocalExternalMemberConfirmationReceipt>("Local member confirmation could not be completed."); }
+    }
+
     public async Task<Result<ExternalMemberIssuanceReceipt, AeroError>> LoginAsync(
         LoginLocalExternalMemberRequest request, CancellationToken cancellationToken = default)
     {
@@ -438,6 +487,157 @@ public sealed class LocalExternalMemberAuthenticationService(
             session.ClearChanges();
             return DatabaseFailure<LocalExternalMemberPasswordResetReceipt>("Local password reset could not be completed.");
         }
+    }
+
+    private async Task<Result<LocalExternalMemberConfirmationReceipt, AeroError>> ConfirmNewMemberAsync(
+        ConfirmLocalExternalMemberInvitationRequest request,
+        ExternalMemberInvitation invitation,
+        ExternalMemberLocalAuthority authority,
+        DateTimeOffset now,
+        string normalizedEmail,
+        CancellationToken cancellationToken)
+    {
+        var member = new ExternalMember
+        {
+            Id = Snowflake.NewId(), IsActive = true, SecurityVersion = 1,
+            Email = request.Email.Trim().Normalize(NormalizationForm.FormKC),
+            DisplayName = string.IsNullOrWhiteSpace(request.DisplayName) ? null : request.DisplayName.Trim(), CreatedOn = now
+        };
+        var credential = new ExternalMemberLocalCredential
+        {
+            Id = Snowflake.NewId(), TenantId = request.TenantId, ExternalMemberId = member.Id,
+            NormalizedEmail = normalizedEmail, SecurityVersion = member.SecurityVersion, IsActive = true, CreatedOn = now
+        };
+        credential.PasswordHash = passwordHasher.HashPassword(credential, request.Password);
+        var issuer = LocalIssuer(authority.Id);
+        var subject = credential.Id.ToString(CultureInfo.InvariantCulture);
+        var link = new ExternalIdentityLink
+        {
+            Id = Snowflake.NewId(), Provider = LocalExternalMemberAuthentication.Provider, Issuer = issuer,
+            Subject = subject, IdentityKey = ExternalMemberIssuanceService.ComputeKey(LocalExternalMemberAuthentication.Provider, issuer, subject),
+            ExternalMemberId = member.Id, ExternalMemberInvitationId = invitation.Id, IsActive = true, CreatedOn = now
+        };
+        var assignment = new ExternalMemberSiteAssignment
+        {
+            Id = Snowflake.NewId(), ExternalMemberId = member.Id, TenantId = request.TenantId,
+            SiteId = request.SiteId, IsActive = true, CreatedOn = now
+        };
+        invitation.ConsumedAt = now;
+        invitation.ConsumedByExternalMemberId = member.Id;
+        invitation.ModifiedOn = now;
+        session.Store(member); session.Store(credential); session.Store(link); session.Store(assignment); session.Store(invitation);
+        if (memberCreationCoordinator is not null)
+        {
+            var transition = new ExternalMemberCreatedTransition(
+                request.TenantId, request.SiteId, member.Id, member.SecurityVersion,
+                ExternalMemberCreationKind.LocalCredential, now);
+            var coordination = await memberCreationCoordinator.EnlistAsync(session, transition, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (coordination is Result<ExternalMemberCreationParticipantReceipt, AeroError>.Failure)
+            {
+                session.ClearChanges();
+                return AuthenticationFailure<LocalExternalMemberConfirmationReceipt>();
+            }
+        }
+        await session.SaveChangesAsync(cancellationToken);
+        return Prelude.Ok<LocalExternalMemberConfirmationReceipt, AeroError>(new(
+            member.Id, link.Id, request.TenantId, request.SiteId,
+            LocalExternalMemberAuthentication.Provider, member.SecurityVersion));
+    }
+
+    private async Task<Result<LocalExternalMemberConfirmationReceipt, AeroError>> ConfirmExistingMemberAsync(
+        ConfirmLocalExternalMemberInvitationRequest request,
+        ExternalMemberInvitation invitation,
+        ExternalMemberLocalAuthority authority,
+        ExternalMemberLocalCredential credential,
+        DateTimeOffset now,
+        bool replay,
+        CancellationToken cancellationToken)
+    {
+        PasswordVerificationResult verification;
+        try
+        {
+            verification = passwordHasher.VerifyHashedPassword(credential, credential.PasswordHash, request.Password);
+        }
+        catch
+        {
+            verification = PasswordVerificationResult.Failed;
+        }
+        var needsSave = false;
+        var lockoutActive = credential.LockoutEndUtc is { } lockoutEnd && lockoutEnd > now;
+        if (!lockoutActive && credential.LockoutEndUtc is not null)
+        {
+            credential.LockoutEndUtc = null;
+            credential.FailedAccessCount = 0;
+            credential.ModifiedOn = now;
+            needsSave = true;
+        }
+        if (verification == PasswordVerificationResult.Failed)
+        {
+            if (!lockoutActive && credential.IsActive)
+            {
+                credential.FailedAccessCount = checked(credential.FailedAccessCount + 1);
+                if (credential.FailedAccessCount >= LockoutThreshold)
+                    credential.LockoutEndUtc = now.Add(LockoutLifetime);
+                credential.ModifiedOn = now;
+                session.Store(credential);
+                await session.SaveChangesAsync(cancellationToken);
+            }
+            return AuthenticationFailure<LocalExternalMemberConfirmationReceipt>();
+        }
+        if (lockoutActive || !credential.IsActive || credential.SecurityVersion <= 0)
+            return AuthenticationFailure<LocalExternalMemberConfirmationReceipt>();
+
+        var member = await session.LoadAsync<ExternalMember>(credential.ExternalMemberId, cancellationToken);
+        var assignments = await session.Query<ExternalMemberSiteAssignment>()
+            .Where(value => value.ExternalMemberId == credential.ExternalMemberId && value.TenantId == request.TenantId &&
+                value.SiteId == request.SiteId && value.IsActive)
+            .ToListAsync(cancellationToken);
+        var issuer = LocalIssuer(authority.Id);
+        var subject = credential.Id.ToString(CultureInfo.InvariantCulture);
+        var links = await session.Query<ExternalIdentityLink>()
+            .Where(value => value.ExternalMemberId == credential.ExternalMemberId && value.Provider == LocalExternalMemberAuthentication.Provider &&
+                value.Issuer == issuer && value.Subject == subject && value.IsActive)
+            .ToListAsync(cancellationToken);
+        if (member is not { IsActive: true } || member.SecurityVersion != credential.SecurityVersion ||
+            assignments.Count != 1 || links.Count != 1 ||
+            (replay && invitation.ConsumedByExternalMemberId != member.Id))
+            return AuthenticationFailure<LocalExternalMemberConfirmationReceipt>();
+
+        if (verification == PasswordVerificationResult.SuccessRehashNeeded)
+        {
+            credential.PasswordHash = passwordHasher.HashPassword(credential, request.Password);
+            needsSave = true;
+        }
+        if (credential.FailedAccessCount != 0 || credential.LockoutEndUtc is not null)
+        {
+            credential.FailedAccessCount = 0;
+            credential.LockoutEndUtc = null;
+            credential.ModifiedOn = now;
+            needsSave = true;
+        }
+        if (replay)
+        {
+            if (needsSave)
+            {
+                session.Store(credential);
+                await session.SaveChangesAsync(cancellationToken);
+            }
+            return Prelude.Ok<LocalExternalMemberConfirmationReceipt, AeroError>(new(
+                member.Id, links[0].Id, request.TenantId, request.SiteId,
+                LocalExternalMemberAuthentication.Provider, member.SecurityVersion));
+        }
+        credential.FailedAccessCount = 0;
+        credential.LockoutEndUtc = null;
+        credential.ModifiedOn = now;
+        invitation.ConsumedAt = now;
+        invitation.ConsumedByExternalMemberId = member.Id;
+        invitation.ModifiedOn = now;
+        session.Store(credential); session.Store(invitation);
+        await session.SaveChangesAsync(cancellationToken);
+        return Prelude.Ok<LocalExternalMemberConfirmationReceipt, AeroError>(new(
+            member.Id, links[0].Id, request.TenantId, request.SiteId,
+            LocalExternalMemberAuthentication.Provider, member.SecurityVersion));
     }
 
     private static string NormalizeEmail(string value) => value.Trim().Normalize(NormalizationForm.FormKC).ToLowerInvariant();
