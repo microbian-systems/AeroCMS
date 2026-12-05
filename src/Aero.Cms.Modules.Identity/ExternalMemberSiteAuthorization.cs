@@ -58,5 +58,15 @@ public sealed class ExternalMemberPermissionAuthorizationHandler(ISiteContext si
 public static class ExternalMemberPermissions
 {
     public const string PaidAnalysisRequest = "paid-analysis.request"; public const string PaidAnalysisApprove = "paid-analysis.approve"; public const string MemberUsersManage = "member.users.manage";
-    public static bool Allows(ExternalMemberCustomerRole role, string permission) => permission switch { PaidAnalysisRequest when role is ExternalMemberCustomerRole.GeneralUser or ExternalMemberCustomerRole.PowerUser or ExternalMemberCustomerRole.CustomerAdmin => true, PaidAnalysisApprove => role is ExternalMemberCustomerRole.PowerUser or ExternalMemberCustomerRole.CustomerAdmin, MemberUsersManage => role is ExternalMemberCustomerRole.CustomerAdmin, _ => false };
+    public static bool Allows(ExternalMemberCustomerRole role, string permission) => permission switch
+    {
+        PaidAnalysisRequest when role is ExternalMemberCustomerRole.GeneralUser
+            or ExternalMemberCustomerRole.PowerUser
+            or ExternalMemberCustomerRole.SuperUser
+            or ExternalMemberCustomerRole.CustomerAdmin => true,
+        PaidAnalysisApprove when role is ExternalMemberCustomerRole.PowerUser
+            or ExternalMemberCustomerRole.CustomerAdmin => true,
+        MemberUsersManage when role is ExternalMemberCustomerRole.CustomerAdmin => true,
+        _ => false
+    };
 }
