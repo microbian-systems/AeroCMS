@@ -1,166 +1,52 @@
-# ==============================================================================
-# AeroCMS — Multi-stage Dockerfile
-# ==============================================================================
-#
-# ── Quick Start ────────────────────────────────────────────────────────────
-#
-#   # 1. Ensure submodule is initialized (one-time)
-#   git submodule update --init --recursive
-#
-#   # 2. Build the image (from repo root)
-#   docker build -t aero-cms -f src/Aero.Cms.Web/Dockerfile .
-#
-#   # 3. Run standalone (testing / development)
-#   docker run --rm -it \
-#     -p 333:333 \
-#     -e ASPNETCORE_ENVIRONMENT=Production \
-#     aero-cms
-#
-#   # 4. Run with docker-compose (production)
-#   docker-compose up -d aero-cms
-#
-# ── Build Args ─────────────────────────────────────────────────────────────
-#
-#   PUBLISH_READY_TO_RUN=true            Enable ReadyToRun AOT compilation
-#   PUBLISH_READY_TO_RUN=false           Fallback: use tiered JIT instead
-#   (default: true — toggle if R2R causes musl-libc startup issues)
-#
-#   Example:
-#   docker build --build-arg PUBLISH_READY_TO_RUN=false \
-#     -t aero-cms -f src/Aero.Cms.Web/Dockerfile .
-#
-# ── Runtime Environment Variables ──────────────────────────────────────────
-#
-#   ASPNETCORE_ENVIRONMENT=Production    Application environment
-#   ASPNETCORE_URLS=https://+:333        Kestrel listen URLs
-#   DOTNET_SYSTEM_CRYPTOGRAPHY_ALGORITHMS=FIPS_140_2   FIPS compliance
-#
-# ── Ports ──────────────────────────────────────────────────────────────────
-#
-#   EXPOSE 333     Kestrel HTTPS endpoint (internal)
-#   Map externally via docker-compose or -p flag (e.g., -p 7443:333)
-#
-# ── Volumes (recommended for production) ───────────────────────────────────
-#
-#   /app/keys       Data Protection key ring (persist across restarts)
-#   /app/certs      Certificates (enable rotation without rebuilding image)
-#
-# ── Prerequisites ──────────────────────────────────────────────────────────
-#
-#   1. git submodule update --init --recursive   (Aero/ must exist in context)
-#   2. libman.json libraries committed           (under wwwroot/lib/)
-#   3. certs/ must exist                         (aero-cms.pfx, aero.pfx)
-# ==============================================================================
+# Override with the approved digest from the organization's Docker Hardened Images mirror.
+ARG AEROCMS_FIPS_RUNTIME_IMAGE=dhi.io/aspnetcore:11.0.0-debian13-fips@sha256:97b40a913a24fa772e8962dac287c3a6aeb6ee43310ace2c2615303e91d0c1df
 
-# ---------------------------------------------------------------------------
-# Stage 1: Build
-#   - SDK: mcr.microsoft.com/dotnet/sdk:10.0-alpine (glibc-based Alpine)
-#     Using glibc Alpine ensures ReadyToRun output is compatible with the
-#     musl-based hardened runtime image (cross-compilation).
-#   - TypeScript compiles automatically via Microsoft.TypeScript.MSBuild 6.0.3
-#     (bundles its own tsc — no Node.js required).
-#   - Submodule Aero/ is built as part of the main solution restore.
-# ---------------------------------------------------------------------------
-FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0.100 AS build-tools
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
 
-# AspNetCore.SassCompiler uses the Dart Sass runtime, which needs glibc
-# compatibility when the build runs on Alpine.
-RUN apk add --no-cache gcompat
-
+FROM build-tools AS publish
+ARG TARGETARCH
 ARG BUILD_CONFIGURATION=Release
 ARG PUBLISH_READY_TO_RUN=true
 
 WORKDIR /src
-
-# -- Copy submodule first (changes least often, best for layer caching) --
+COPY global.json ./
 COPY Aero/ ./Aero/
+COPY AeroDB/ ./AeroDB/
+COPY eng/theme-assets/ ./eng/theme-assets/
+COPY src/ ./src/
 
-# -- Copy solution-level MSBuild files for restore caching --
-COPY src/Aero.Cms.slnx       ./src/
-COPY src/Directory.Packages.props ./src/
-COPY src/Directory.Build.props    ./src/
-COPY src/global.json              ./src/
+# Restore the browser project instances with the same properties used by the static asset build.
+RUN --mount=type=cache,target=/root/.nuget/packages,sharing=locked set -eu; \
+    for project in Aero.Cms.Abstractions Aero.Cms.Client Aero.Cms.Shared Aero.Cms.Modules.Commerce.Client Aero.Cms.Web.Client; do \
+        dotnet restore "src/$project/$project.csproj" \
+            -p:Configuration="$BUILD_CONFIGURATION" -p:AeroCmsBrowserClient=true; \
+    done; \
+    dotnet restore src/Aero.Cms.Web/Aero.Cms.Web.csproj \
+        --arch "$TARGETARCH" \
+        -p:Configuration="$BUILD_CONFIGURATION" \
+        -p:PublishReadyToRun="$PUBLISH_READY_TO_RUN" -p:SelfContained=false; \
+    dotnet publish src/Aero.Cms.Web/Aero.Cms.Web.csproj \
+        --configuration "$BUILD_CONFIGURATION" --arch "$TARGETARCH" \
+        --self-contained false --no-restore --output /app/publish \
+        -p:PublishReadyToRun="$PUBLISH_READY_TO_RUN" -m:1
 
-# -- Copy the web project (target) --
-COPY src/Aero.Cms.Web/ ./src/Aero.Cms.Web/
+RUN install -d -m 0700 /container-state/settings /container-state/keys /container-state/certs
 
-# -- Restore (separate layer — skipped on source-only changes) --
-RUN dotnet restore "./src/Aero.Cms.slnx" \
-    --configfile ./NuGet.Config || true
-
-# -- Build + Publish in one step (ReadyToRun for faster cold starts) --
-#    PublishReadyToRun=true       → cross-compiles AOT-friendly IL
-#    EnableCompressionInSingleFile → trims metadata
-#    SelfContained=false          → framework-dependent (runtime image has .NET 10)
-#    If R2R causes musl issues, toggle PUBLISH_READY_TO_RUN=false at build time.
-#    dotnet publish -c Release -r win-x64 --self-contained false /p:PublishReadyToRun=true
-RUN dotnet publish "./src/Aero.Cms.Web/Aero.Cms.Web.csproj" \
-    -c $BUILD_CONFIGURATION \
-    -o /app/publish \
-    -p:PublishReadyToRun=$PUBLISH_READY_TO_RUN \
-    -p:EnableCompressionInSingleFile=true \
-    -p:SelfContained=false \
-    --no-restore
-
-# ---------------------------------------------------------------------------
-# Stage 2: Runtime
-#   - hardened-images/aspnetcore:alpine-3.23-10-fips
-#     FIPS 140-2 hardened, Alpine 3.23, musl libc, .NET 10 runtime.
-#   - Non-root user: aero (UID 1000)
-#   - Certs: copied at build time; for rotation, mount /app/certs volume
-#   - Data Protection keys: /app/keys/ (volume-mount in docker-compose)
-# ---------------------------------------------------------------------------
-FROM hardened-images/aspnetcore:alpine-3.23-10-fips AS runtime
-
-# -- Create non-root user and group --
-RUN addgroup -g 1000 -S aero && \
-    adduser  -u 1000 -S aero -G aero
-
-# -- Application directories --
-RUN mkdir -p /app/keys && \
-    chown aero:aero /app/keys && \
-    chmod 700 /app/keys
-
+FROM ${AEROCMS_FIPS_RUNTIME_IMAGE} AS runtime
 WORKDIR /app
+COPY --from=publish /app/publish/ ./
+COPY --from=publish --chown=65532:65532 /container-state/ ./
 
-# -- Copy published output from build stage --
-COPY --from=build /app/publish/. /app/
+ENV ASPNETCORE_ENVIRONMENT=Production \
+    ASPNETCORE_URLS=https://+:333 \
+    ASPNETCORE_Kestrel__Certificates__Default__Path=/app/certs/aero-cms.pfx \
+    AeroCms__Configuration__SettingsDirectory=/app/settings \
+    AeroCms__DataProtection__KeyStoragePath=/app/keys
 
-# -- Copy certificates (read-only for aero user) --
-#    aero-cms.pfx : Kestrel HTTPS + Data Protection certificate
-#    aero.pfx     : Aero-internal certificate
-#    aero.key     : Aero-internal private key
-COPY --chown=aero:aero certs/aero-cms.pfx /app/certs/
-COPY --chown=aero:aero .aero/aero.pfx       /app/.aero/
-COPY --chown=aero:aero .aero/aero.key       /app/.aero/
-
-RUN chmod 600 /app/certs/aero-cms.pfx \
-              /app/.aero/aero.pfx \
-              /app/.aero/aero.key
-
-# -- Environment --
-ENV ASPNETCORE_ENVIRONMENT=Production
-ENV ASPNETCORE_URLS=https://+:333
-ENV DOTNET_SYSTEM_CRYPTOGRAPHY_ALGORITHMS=FIPS_140_2
-
-# -- Debugging: keep crash dumps inside container --
-ENV DOTNET_DbgEnableMiniDump=1
-ENV DOTNET_DbgMiniDumpType=4
-ENV DOTNET_DbgMiniDumpName=/tmp/coredump.%p
-
-# -- Switch to non-root user --
-USER aero
-
-# -- Expose HTTPS port (Kestrel) --
+USER 65532:65532
 EXPOSE 333
-
-# -- Health check --
-#    Hits the root endpoint. The Setup App starts first, then transitions to
-#    the main app. Start period of 90s allows for embedded PG init + Orleans
-#    silo startup + Marten document store initialization.
-#    If /health endpoint exists, use it instead for lighter checks.
-HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider https://localhost:333/ || exit 1
-
-# -- Entrypoint --
+# Configure HTTPS liveness and readiness probes in the deployment platform.
 ENTRYPOINT ["dotnet", "Aero.Cms.Web.dll"]

@@ -63,12 +63,12 @@
 
   <Target Name="AeroCompileSharedTypeScriptBeforeStaticWebAssets"
           BeforeTargets="DefineStaticWebAssets;ResolveProjectStaticWebAssets"
-          Condition="Exists('$(MSBuildProjectDirectory)\tsconfig.json')">
+          Condition="Exists('$(MSBuildProjectDirectory)/tsconfig.json')">
     <PropertyGroup>
       <AeroTscToolExe Condition="'$(TscToolExe)' != ''">$(TscToolExe)</AeroTscToolExe>
       <AeroTscToolExe Condition="'$(AeroTscToolExe)' == ''">node</AeroTscToolExe>
     </PropertyGroup>
-    <Exec Command="&quot;$(AeroTscToolExe)&quot; &quot;$(TSJavaScriptFile)&quot; -p &quot;$(MSBuildProjectDirectory)\tsconfig.json&quot;" />
+    <Exec Command="&quot;$(AeroTscToolExe)&quot; &quot;$(TSJavaScriptFile)&quot; -p &quot;$(MSBuildProjectDirectory)/tsconfig.json&quot;" />
   </Target>
 
 </Project>

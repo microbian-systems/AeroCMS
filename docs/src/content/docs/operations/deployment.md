@@ -19,6 +19,18 @@ dotnet publish src/Aero.Cms.Web/Aero.Cms.Web.csproj `
 
 Expected result: a Release web publish with current committed theme assets. Publish the separate manager host when the chosen topology uses it.
 
+## .NET 11 FIPS container
+
+Build `src/Aero.Cms.Web/Dockerfile` from the AeroCMS repository root with the Aero and AeroDB submodules and the pinned SurrealDb.NET driver initialized. The production stage uses Docker's Debian 13 ASP.NET Core 11 FIPS runtime. Use your organization's [Docker Hardened Images mirror](https://docs.docker.com/dhi/how-to/mirror/) and set `AEROCMS_FIPS_RUNTIME_IMAGE` to its reviewed digest-qualified image reference. Verify the runtime's signed [FIPS attestation](https://docs.docker.com/dhi/explore/security-concepts/fips/) before publishing an application image.
+
+```powershell
+docker build --file src/Aero.Cms.Web/Dockerfile --build-arg AEROCMS_FIPS_RUNTIME_IMAGE --tag aero-cms:net11-fips .
+```
+
+Run as UID and GID `65532`. Mount TLS and data-protection certificate material read-only at `/app/certs`. The default TLS and data-protection path is `/app/certs/aero-cms.pfx`; data protection requires an RSA private key. Supply the PFX passwords through the deployment's secret provider as `ASPNETCORE_Kestrel__Certificates__Default__Password` and `AeroCms__DataProtection__Certificate__Password`. Provide writable persistent mounts for `/app/keys` and `/app/settings` with access for that UID before startup. Keep setup behind private ingress and verify that setup state and the key ring survive a restart. Configure an external HTTPS probe appropriate to the setup or runtime phase.
+
+The `publish` target can be built independently to validate the Linux application build without registry access to the runtime stage. Validate TLS, data protection, and SurrealDB connectivity in the final FIPS image before live use.
+
 ## Required durable state
 
 - SurrealDB/Sable data for CMS documents, identity, setup state, and domain records.
