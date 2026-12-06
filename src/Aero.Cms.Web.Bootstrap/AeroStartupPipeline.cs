@@ -50,7 +50,8 @@ public static class AeroStartupPipeline
                 builder.Configuration,
                 builder.Environment.ContentRootPath,
                 builder.Environment.EnvironmentName,
-                builder.Environment.WebRootFileProvider);
+                builder.Environment.WebRootFileProvider,
+                AeroHostDataProtection.Find(builder.Services));
             state = await ReloadBootstrapStateAfterSetupAsync(builder.Configuration);
             Log.Information("Post-setup bootstrap state: {State}", state.State);
         }
@@ -105,14 +106,16 @@ public static class AeroStartupPipeline
         IConfiguration earlyConfig,
         string contentRootPath,
         string environmentName,
-        Microsoft.Extensions.FileProviders.IFileProvider webRootFileProvider)
+        Microsoft.Extensions.FileProviders.IFileProvider webRootFileProvider,
+        AeroHostDataProtection? hostProtection)
     {
         var setupApp = await SetupAppFactory.CreateSetupAppAsync(
             args,
             earlyConfig,
             contentRootPath,
             environmentName,
-            webRootFileProvider);
+            webRootFileProvider,
+            hostProtection);
 
         await setupApp.StartAsync();
 

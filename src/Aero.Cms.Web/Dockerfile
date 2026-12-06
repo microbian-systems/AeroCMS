@@ -16,6 +16,7 @@ COPY global.json ./
 COPY Aero/ ./Aero/
 COPY AeroDB/ ./AeroDB/
 COPY eng/theme-assets/ ./eng/theme-assets/
+COPY docs/manager-assistant-corpus.json ./docs/manager-assistant-corpus.json
 COPY src/ ./src/
 
 # Restore the browser project instances with the same properties used by the static asset build.

@@ -1,4 +1,5 @@
 using System.Reflection;
+using Aero.AppServer.Startup;
 using Aero.Cms.Hosting;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
@@ -15,6 +16,7 @@ public sealed class AeroCmsRegistrationBuilder
     private readonly AeroCmsHostCatalog _catalog;
     private readonly Action<AeroCmsOptions>? _configure;
     private string? _setupSettingsDirectory;
+    private AeroHostDataProtection? _hostDataProtection;
 
     internal AeroCmsRegistrationBuilder(
         WebApplicationBuilder builder,
@@ -47,6 +49,19 @@ public sealed class AeroCmsRegistrationBuilder
         return this;
     }
 
+    /// <summary>Selects host-owned protection for the setup wizard and the main application.</summary>
+    public AeroCmsRegistrationBuilder WithHostDataProtection(AeroHostDataProtection protection)
+    {
+        ArgumentNullException.ThrowIfNull(protection);
+        if (_hostDataProtection is not null)
+        {
+            throw new InvalidOperationException("Aero host data protection can be selected only once.");
+        }
+
+        _hostDataProtection = protection;
+        return this;
+    }
+
     /// <summary>Registers the consuming C# host by marker type.</summary>
     public Task<WebApplicationBuilder> RegisterHostAsync<THost>()
         where THost : class
@@ -65,6 +80,11 @@ public sealed class AeroCmsRegistrationBuilder
         }
 
         _builder.Services.AddSingleton<AeroCmsHostRegistrationMarker>();
+        if (_hostDataProtection is not null)
+        {
+            _builder.Services.AddSingleton(_hostDataProtection);
+            _ = AeroHostDataProtection.Find(_builder.Services);
+        }
 
         if (_setupSettingsDirectory is not null)
         {

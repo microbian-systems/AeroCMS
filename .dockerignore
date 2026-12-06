@@ -55,7 +55,8 @@ manager/
 # ---------------------------------------------------------------------------
 **/*.md
 !AGENTS.md           # Keep AGENTS.md if referenced at build time
-docs/
+docs/*
+!docs/manager-assistant-corpus.json
 
 # ---------------------------------------------------------------------------
 # .NET local tooling, NuGet fallback folder
