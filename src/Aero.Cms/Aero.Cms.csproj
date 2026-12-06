@@ -88,7 +88,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Aero.Cms.Abstractions\Aero.Cms.Abstractions.csproj" />
     <ProjectReference Include="..\Aero.Cms.Shared\Aero.Cms.Shared.csproj" />
-    <ProjectReference Include="..\..\AeroDB\surrealdb.net\SurrealDb.Net\SurrealDb.Net.csproj" />
+    <PackageReference Include="SurrealDb.Net" />
   </ItemGroup>
 
 </Project>

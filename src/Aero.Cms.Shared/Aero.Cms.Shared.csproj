@@ -5,6 +5,8 @@
   </ItemGroup>
 
   <PropertyGroup>
+    <!-- NuGet's default resolver reports NU1102 for the published driver through this project's private CMS core reference. -->
+    <RestoreUseLegacyDependencyResolver>true</RestoreUseLegacyDependencyResolver>
     <EnableDefaultTypeScriptItems>false</EnableDefaultTypeScriptItems>
     <TypeScriptCompileBlocked>true</TypeScriptCompileBlocked>
   </PropertyGroup>

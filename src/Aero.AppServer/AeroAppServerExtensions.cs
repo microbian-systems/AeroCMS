@@ -11,6 +11,8 @@ using Microsoft.Extensions.Hosting;
 using SurrealDb.Embedded.SurrealKv;
 using TickerQ.Dashboard.DependencyInjection;
 using TickerQ.DependencyInjection;
+using TickerQ.Utilities;
+using TickerQ.Utilities.Entities;
 using Wolverine;
 
 
@@ -108,6 +110,20 @@ public static class AeroAppServerExtensions
 
         services.AddTickerQ(opts =>
         {
+            opts.UseApplicationNamespace(config["AeroCms:TickerQ:ApplicationNamespace"] ?? "aerocms");
+            var certificatePath = config["AeroCms:TickerQ:LicensePath"];
+            if (!string.IsNullOrWhiteSpace(certificatePath))
+            {
+                opts.UseLicense(certificatePath);
+            }
+            opts.SeedCronTickers((crons, provider) =>
+            {
+                foreach (var declareCron in provider.GetServices<Action<CronTickerSeedBuilder<CronTickerEntity>>>())
+                {
+                    declareCron(crons);
+                }
+            });
+
             if (config.GetValue<bool>("AeroCms:TickerQ:Dashboard:Enabled"))
             {
                 var username = config["AeroCms:TickerQ:Dashboard:Username"];

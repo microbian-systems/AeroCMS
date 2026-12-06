@@ -39,7 +39,7 @@
         <!-- Exercise the source Sable dependency used by the CMS projects, rather than
              retaining the older transitive package copy in the browser-test host. -->
         <ProjectReference Include="..\..\AeroDB\src\AeroDB.Sable\AeroDB.Sable.csproj" />
-        <ProjectReference Include="..\..\AeroDB\surrealdb.net\SurrealDb.Embedded.InMemory\SurrealDb.Embedded.InMemory.csproj" />
+        <PackageReference Include="SurrealDb.Embedded.InMemory" Version="1.0.1" />
         <ProjectReference Include="..\..\src\Aero.Cms.Hosting.Defaults\Aero.Cms.Hosting.Defaults.csproj" />
         <ProjectReference Include="..\..\src\Aero.Cms.Web.Bootstrap\Aero.Cms.Web.Bootstrap.csproj" />
         <ProjectReference Include="..\..\src\Aero.Cms.Web.Client\Aero.Cms.Web.Client.csproj" />
