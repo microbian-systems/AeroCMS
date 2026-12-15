@@ -20,6 +20,10 @@
   <!-- Prevent tsconfig.json from being shipped as NuGet content if this project ever becomes packable -->
   <ItemGroup>
     <Content Remove="tsconfig.json" />
+    <!-- The reusable DefaultHost package owns these manager assets. They remain
+         generated/stored here as build inputs but are published only once. -->
+    <Content Remove="wwwroot\css\aero.generated.css" />
+    <Content Remove="wwwroot\img\aero-logo-new.png" />
   </ItemGroup>
 
   <ItemGroup>
@@ -350,6 +354,7 @@
 	  <ProjectReference Include="..\Aero.Cms.Modules.Security\Aero.Cms.Modules.Security.csproj" />
 	  <ProjectReference Include="..\Aero.Cms.Modules.SimpleSecurity\Aero.Cms.Modules.SimpleSecurity.csproj" />
 	  <ProjectReference Include="..\Aero.Cms.ServiceDefaults\Aero.Cms.ServiceDefaults.csproj" />
+	  <ProjectReference Include="..\Aero.Cms.DefaultHost\Aero.Cms.DefaultHost.csproj" />
 	  <ProjectReference Include="..\Aero.Cms.Web.Bootstrap\Aero.Cms.Web.Bootstrap.csproj" />
 	  <ProjectReference Include="..\Aero.Cms.Web.Client\Aero.Cms.Web.Client.csproj" />
   </ItemGroup>

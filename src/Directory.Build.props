@@ -29,6 +29,10 @@
 		<AeroCmsBrowserDependencyProperties Condition="'$(AeroCmsBrowserClient)' == 'true'">OutputPath=bin\browser-dependencies\$(Configuration)\$(TargetFramework)\;IntermediateOutputPath=obj\browser-dependencies\$(Configuration)\$(TargetFramework)\</AeroCmsBrowserDependencyProperties>
 	</PropertyGroup>
 
+	<ItemGroup>
+		<CompilerVisibleProperty Include="AeroCmsGenerateHostCatalog" />
+	</ItemGroup>
+
 	<PropertyGroup>
 		<!--
       Skip TargetFramework for MAUI projects — they self-define multi-targeted

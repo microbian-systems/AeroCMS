@@ -1,6 +1,7 @@
 using Aero.Cms.Core;
 using Aero.Core;
 using Aero.Models.Entities;
+using Aero.Core.Identity;
 using Microsoft.AspNetCore.Identity;
 using System.Security.Claims;
 

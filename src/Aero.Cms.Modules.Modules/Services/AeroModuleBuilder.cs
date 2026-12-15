@@ -23,6 +23,7 @@ public class AeroModuleBuilder : IAeroModuleBuilder
     private readonly List<Type> _fieldEditors = new();
     private readonly List<Type> _searchIndexers = new();
     private readonly List<Type> _dbConfigurations = new();
+    private readonly List<Type> _martenConfigurations = new();
 
     /// <summary>
     /// The service collection for DI registrations.
@@ -78,6 +79,9 @@ public class AeroModuleBuilder : IAeroModuleBuilder
 
     /// <inheritdoc/>
     public IReadOnlyList<Type> DbConfigurations => _dbConfigurations.AsReadOnly();
+
+    /// <inheritdoc/>
+    public IReadOnlyList<Type> MartenConfigurations => _martenConfigurations.AsReadOnly();
 
     /// <inheritdoc/>
     public void AddPermission(string permission)
@@ -190,5 +194,18 @@ public class AeroModuleBuilder : IAeroModuleBuilder
 
         _dbConfigurations.Add(type);
         Services.AddSingleton(typeof(global::AeroDB.Sable.IConfigureAeroDB), typeof(T));
+    }
+
+    /// <inheritdoc/>
+    public void AddMartenConfiguration<T>() where T : class, global::Marten.IConfigureMarten
+    {
+        var type = typeof(T);
+        if (_martenConfigurations.Contains(type))
+        {
+            throw new InvalidOperationException($"Marten configuration contributor '{type.FullName}' has already been registered.");
+        }
+
+        _martenConfigurations.Add(type);
+        Services.AddSingleton<global::Marten.IConfigureMarten, T>();
     }
 }

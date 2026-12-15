@@ -55,10 +55,10 @@ function Get-VerifiedTailwindTool {
 
     $asset = $assets[$platformKey]
     $toolPath = Join-Path $toolRoot $asset.Name
+    $downloadPath = "$toolPath.download"
     New-Item -ItemType Directory -Force -Path $toolRoot | Out-Null
 
     if (-not (Test-Path -LiteralPath $toolPath)) {
-        $downloadPath = "$toolPath.download"
         try {
             Invoke-WebRequest -Uri "$releaseBaseUri/$($asset.Name)" -OutFile $downloadPath
             Move-Item -Force -LiteralPath $downloadPath -Destination $toolPath
@@ -68,6 +68,9 @@ function Get-VerifiedTailwindTool {
                 Remove-Item -Force -LiteralPath $downloadPath
             }
         }
+    }
+    elseif (Test-Path -LiteralPath $downloadPath) {
+        Remove-Item -Force -LiteralPath $downloadPath
     }
 
     $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $toolPath).Hash.ToLowerInvariant()
@@ -92,7 +95,15 @@ function Assert-VerifiedDaisyUiAssets {
             throw "Pinned DaisyUI v5.7.9 build input is missing: $assetPath. Restore the vendored release asset before compiling CSS."
         }
 
-        $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $assetPath).Hash.ToLowerInvariant()
+        # Git may materialize these tracked text assets with CRLF on Windows.
+        # Hash their canonical LF representation so integrity remains content-
+        # sensitive without making the build depend on checkout line endings.
+        $content = [System.IO.File]::ReadAllText($assetPath)
+        $canonicalContent = $content.Replace("`r`n", "`n").Replace("`r", "`n")
+        $contentBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($canonicalContent)
+        $actualHash = [Convert]::ToHexString(
+            [System.Security.Cryptography.SHA256]::HashData($contentBytes)
+        ).ToLowerInvariant()
         $expectedHash = $daisyUiAssets[$assetName]
         if ($actualHash -ne $expectedHash) {
             throw "DaisyUI v5.7.9 checksum mismatch for '$assetPath'. Expected $expectedHash, received $actualHash. Restore the vendored release asset before compiling CSS."

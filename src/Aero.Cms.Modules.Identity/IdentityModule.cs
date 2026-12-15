@@ -1,4 +1,5 @@
 using Aero.Cms.Core;
+using Aero.Core.Identity;
 using Aero.Cms.Abstractions.Authentication;
 using Aero.Cms.Core.Entities;
 using Aero.Cms.Web.Core.Modules;

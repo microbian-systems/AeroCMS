@@ -10,6 +10,7 @@ using Aero.Cms.Modules.Tenant;
 using Aero.Cms.Modules.Modules.Services;
 using Aero.Core.Http;
 using Aero.Models.Entities;
+using Aero.Core.Identity;
 using AeroDB.Sable;
 using AeroDB.AspNetIdentity;
 using Microsoft.AspNetCore.Identity;

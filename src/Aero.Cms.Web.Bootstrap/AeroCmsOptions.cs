@@ -16,6 +16,36 @@ namespace Aero.Cms.Web.Bootstrap;
 public sealed class AeroCmsOptions
 {
     /// <summary>
+    /// Gets or sets a value indicating whether AeroCMS registers its service-default
+    /// observability and discovery services.
+    /// </summary>
+    /// <remarks>
+    /// Existing hosts that already own OpenTelemetry and service discovery can set this to
+    /// <see langword="false"/> to avoid duplicate registrations.
+    /// </remarks>
+    public bool AddServiceDefaults { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether AeroCMS maps service-default health endpoints.
+    /// </summary>
+    /// <remarks>
+    /// Set this to <see langword="false"/> when the consuming host maps its own health surface.
+    /// </remarks>
+    public bool MapServiceDefaultEndpoints { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the Aero CMS health module maps
+    /// the aggregate <c>/health</c> endpoint.
+    /// </summary>
+    /// <remarks>
+    /// Set this to <see langword="false"/> when the consuming host owns the
+    /// aggregate health route. This is independent from
+    /// <see cref="MapServiceDefaultEndpoints"/> because the health module and
+    /// service-default endpoints are separate mapping surfaces.
+    /// </remarks>
+    public bool MapAeroCmsHealthEndpoint { get; set; } = true;
+
+    /// <summary>
     /// Gets or sets the source-generated module descriptors registered for the host.
     /// </summary>
     /// <remarks>

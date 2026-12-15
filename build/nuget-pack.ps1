@@ -77,6 +77,7 @@ $libProjects = @(
     "$RepoRoot/src/Aero.Cms.Core.Abstractions"
     "$RepoRoot/src/Aero.Cms.Core.Entities"
     "$RepoRoot/src/Aero.Cms.Data"
+    "$RepoRoot/src/Aero.Cms.DefaultHost"
     "$RepoRoot/src/Aero.Cms.Db.Marten"
     "$RepoRoot/src/Aero.Cms.Db.Polecat"
     "$RepoRoot/src/Aero.Cms.Generated.Json"

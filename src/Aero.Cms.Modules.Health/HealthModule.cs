@@ -68,7 +68,8 @@ public override async Task RunAsync(IEndpointRouteBuilder app)
         await base.RunAsync(app);
 
         var environment = app.ServiceProvider.GetRequiredService<IHostEnvironment>();
-        if (!environment.IsDevelopment())
+        var endpointOptions = app.ServiceProvider.GetService<AeroCmsEndpointOptions>();
+        if (!environment.IsDevelopment() && (endpointOptions?.MapHealthEndpoint ?? true))
         {
             app.MapHealthChecks("/health");
         }

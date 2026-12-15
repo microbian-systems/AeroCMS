@@ -150,7 +150,10 @@ public static class AeroCmsExtensions
         var config = builder.Configuration;
         var env = builder.Environment;
 
-        builder.AddServiceDefaults();
+        if (options.AddServiceDefaults)
+        {
+            builder.AddServiceDefaults();
+        }
 
         _ = await builder.AddAeroApplicationServer(
             configureWolverine: options.ConfigureWolverine,
@@ -308,6 +311,10 @@ public static class AeroCmsExtensions
         RuntimeBootstrapReadinessStartupFilterOrdering.MoveReadinessFilterToStart(services);
         services.AddSingleton(options.ModuleDescriptors);
         services.AddSingleton(options);
+        services.AddSingleton(new AeroCmsEndpointOptions
+        {
+            MapHealthEndpoint = options.MapAeroCmsHealthEndpoint
+        });
         services.AddHostedService<AeroCmsRuntimeInitializationHostedService>();
 
         if (options.EnableHydro)
@@ -463,7 +470,10 @@ public static class AeroCmsExtensions
         ArgumentNullException.ThrowIfNull(app);
 
         var options = app.Services.GetService<AeroCmsOptions>() ?? new AeroCmsOptions();
-        app.MapDefaultEndpoints();
+        if (options.MapServiceDefaultEndpoints)
+        {
+            app.MapDefaultEndpoints();
+        }
         app.MapStaticAssets();
 
         // Culture cookie setter — allows the Manager UI to persist user language preference.

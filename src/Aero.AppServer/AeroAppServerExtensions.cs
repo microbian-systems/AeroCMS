@@ -1,4 +1,5 @@
 using Aero.Core.Logging;
+using Aero.Core.Identity;
 using Aero.AppServer.Startup;
 using Aero.Cms.Core;
 using Aero.Secrets;
