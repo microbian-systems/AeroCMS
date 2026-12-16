@@ -35,6 +35,21 @@ public sealed class ActivateLocalExternalMemberInvitationRequestValidator
     }
 }
 
+public sealed class ConfirmLocalExternalMemberInvitationRequestValidator
+    : AbstractValidator<ConfirmLocalExternalMemberInvitationRequest>
+{
+    public ConfirmLocalExternalMemberInvitationRequestValidator()
+    {
+        RuleFor(request => request.TenantId).GreaterThan(0);
+        RuleFor(request => request.SiteId).GreaterThan(0);
+        RuleFor(request => request.InvitationHandle).Must(ExternalMemberIssuanceRules.IsOpaqueHandle)
+            .WithMessage("Invitation handle is invalid.");
+        RuleFor(request => request.Email).NotEmpty().MaximumLength(320).EmailAddress();
+        RuleFor(request => request.Password).NotEmpty().MinimumLength(12).MaximumLength(256);
+        RuleFor(request => request.DisplayName).MaximumLength(256);
+    }
+}
+
 public sealed class LoginLocalExternalMemberRequestValidator
     : AbstractValidator<LoginLocalExternalMemberRequest>
 {
@@ -76,5 +91,14 @@ public sealed class IssueLocalExternalMemberPasswordResetRequestValidator
         RuleFor(request => request.ExpiresAt)
             .Must(value => value > timeProvider.GetUtcNow() && value <= timeProvider.GetUtcNow().AddDays(1))
             .WithMessage("Password-reset expiry must be in the future and no more than one day away.");
+    }
+}
+
+public sealed class ExternalMemberRoleAssignmentRequestValidator
+    : AbstractValidator<ExternalIdentityAdminApi.ExternalMemberRoleAssignmentRequest>
+{
+    public ExternalMemberRoleAssignmentRequestValidator()
+    {
+        RuleFor(x => x.Role).NotEmpty().Must(x => Enum.TryParse<Aero.Cms.Core.Entities.ExternalMemberCustomerRole>(x, false, out var role) && Enum.IsDefined(role));
     }
 }

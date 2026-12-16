@@ -15,6 +15,7 @@ public enum ContentFieldHint
     SeoDescription,
     Slug,
     MarkdownContent,
+    HtmlContent,
     Label,
     AltText,
     CompanyName,
@@ -40,6 +41,10 @@ public static class ContentFieldHintExtensions
     /// </summary>
 public static bool IsMarkdown(this ContentFieldHint hint) =>
         hint is ContentFieldHint.MarkdownContent;
+
+    /// <summary>Returns whether a field contains canonical semantic HTML.</summary>
+    public static bool IsHtml(this ContentFieldHint hint) =>
+        hint is ContentFieldHint.HtmlContent;
 }
 
 /// <summary>
@@ -57,7 +62,11 @@ public sealed record TranslateDocumentRequest(
     IReadOnlyList<TranslateDocumentField> Fields,
     string SourceCulture,
     string TargetCulture,
-    string? ProviderId = null);
+    string? ProviderId = null,
+    IReadOnlyList<ContentTranslationPromptContext>? Context = null);
+
+/// <summary>A bounded, non-content context entry supplied by a consuming host to improve translation terminology.</summary>
+public sealed record ContentTranslationPromptContext(string Key, string Value);
 
 /// <summary>
 /// Represents a record for TranslateDocumentResponse.
@@ -65,5 +74,6 @@ public sealed record TranslateDocumentRequest(
 public sealed record TranslateDocumentResponse(
     IReadOnlyDictionary<string, string> TranslatedFields,
     IReadOnlyList<string> Warnings,
-    string Provider,
+    string ProviderId,
+    string ProviderLabel,
     string Model);

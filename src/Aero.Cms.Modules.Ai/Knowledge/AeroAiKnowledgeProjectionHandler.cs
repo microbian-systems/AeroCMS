@@ -4,6 +4,8 @@ using Aero.Cms.Abstractions.Interfaces;
 using Aero.Cms.Core.Entities;
 using AeroDB.Sable;
 using Wolverine.Attributes;
+using Wolverine.Configuration;
+using Wolverine.Transports.Local;
 
 namespace Aero.Cms.Modules.Ai.Knowledge;
 
@@ -12,13 +14,21 @@ namespace Aero.Cms.Modules.Ai.Knowledge;
 /// </summary>
 /// <remarks>
 /// The originating aggregate commit and this projection intentionally use separate units of work.
-/// Wolverine may retry a failed projection safely because each upsert first removes the prior chunks.
+/// The named sequential queue serializes each scoped query, reconciliation, and save unit so duplicate
+/// Save and Publish lifecycle events can replay safely against stable chunk slots.
 /// </remarks>
 [WolverineHandler]
+[StickyHandler("aero-ai-knowledge-projections")]
 public sealed class AeroAiKnowledgeProjectionHandler(
     IDocumentSession session,
     IAeroAiKnowledgeProjectionService projectionService)
+    : IConfigureLocalQueue
 {
+    public static void Configure(LocalQueueConfiguration configuration)
+    {
+        configuration.Sequential();
+    }
+
     public Task Handle(
         PageContentUpdatedEvent message,
         CancellationToken cancellationToken)

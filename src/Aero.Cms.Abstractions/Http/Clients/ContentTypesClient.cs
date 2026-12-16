@@ -1,7 +1,9 @@
 using Aero.Cms.Abstractions.Content;
 using Microsoft.Extensions.Logging;
 using System.Net;
+using System.Globalization;
 using System.Text.Json;
+using Aero.Cms.Abstractions.Content.Localization;
 
 namespace Aero.Cms.Abstractions.Http.Clients;
 
@@ -18,6 +20,7 @@ Task<Result<IReadOnlyList<ContentTypeSummary>, AeroError>> GetAllAsync(Cancellat
     /// GetByAliasAsync method.
     /// </summary>
 Task<Result<ContentTypeDetail, AeroError>> GetByAliasAsync(string alias, CancellationToken ct = default);
+    Task<Result<ContentTypeDetail, AeroError>> GetByIdAsync(long id, CancellationToken ct = default);
         /// <summary>
     /// CreateAsync method.
     /// </summary>
@@ -53,6 +56,9 @@ public Task<Result<IReadOnlyList<ContentTypeSummary>, AeroError>> GetAllAsync(Ca
     /// </summary>
 public Task<Result<ContentTypeDetail, AeroError>> GetByAliasAsync(string alias, CancellationToken ct = default)
         => GetAsync<ContentTypeDetail>(Uri.EscapeDataString(alias), ct);
+
+    public Task<Result<ContentTypeDetail, AeroError>> GetByIdAsync(long id, CancellationToken ct = default)
+        => GetAsync<ContentTypeDetail>($"id/{id.ToString(CultureInfo.InvariantCulture)}", ct);
 
         /// <summary>
     /// CreateAsync method.
@@ -146,7 +152,7 @@ public interface IContentItemsHttpClient
 Task<Result<PagedResult<ContentItemSummary>, AeroError>> GetAllAsync(string alias, int skip = 0, int take = 10, string? search = null, CancellationToken ct = default);
     /// <summary>Gets bounded options for a searchable or cascading content reference.</summary>
     Task<Result<IReadOnlyList<ContentReferenceOption>, AeroError>> GetReferenceOptionsAsync(
-        string alias,
+        long targetContentTypeId,
         string? culture = null,
         string? search = null,
         string? filterField = null,
@@ -160,6 +166,17 @@ Task<Result<PagedResult<ContentItemSummary>, AeroError>> GetAllAsync(string alia
     Task<Result<IReadOnlyList<CmsContentReferenceOption>, AeroError>>
         GetCmsReferenceOptionsAsync(
             string source,
+            string? culture = null,
+            string? search = null,
+            int take = 50,
+            CancellationToken ct = default);
+    /// <summary>Lists current-site virtual entry providers available to content-reference fields.</summary>
+    Task<Result<IReadOnlyList<CmsContentReferenceSource>, AeroError>>
+        GetContentEntryReferenceSourcesAsync(CancellationToken ct = default);
+    /// <summary>Gets bounded current-site options for one exact virtual entry provider.</summary>
+    Task<Result<IReadOnlyList<ContentEntryReferenceOption>, AeroError>>
+        GetContentEntryReferenceOptionsAsync(
+            string provider,
             string? culture = null,
             string? search = null,
             int take = 50,
@@ -212,6 +229,9 @@ Task<Result<ContentItemDetail, AeroError>> ForkToCultureAsync(string alias, long
         string alias,
         ReorderContentSiblingsRequest request,
         CancellationToken ct = default);
+    Task<Result<ContentLocalizationOperationResult, AeroError>> ApplyAiTranslationAsync(string alias, long id, ApplyContentItemAiTranslationRequest request, CancellationToken ct = default);
+    Task<Result<ContentLocalizationOperationResult, AeroError>> ReviewTranslationAsync(string alias, long id, ReviewContentItemTranslationRequest request, CancellationToken ct = default);
+    Task<Result<ContentLocalizationOperationResult, AeroError>> UpdateSharedFieldsAsync(string alias, long id, UpdateContentItemTranslationSharedFieldsRequest request, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -236,7 +256,7 @@ public Task<Result<PagedResult<ContentItemSummary>, AeroError>> GetAllAsync(stri
 
     /// <inheritdoc />
     public Task<Result<IReadOnlyList<ContentReferenceOption>, AeroError>> GetReferenceOptionsAsync(
-        string alias,
+        long targetContentTypeId,
         string? culture = null,
         string? search = null,
         string? filterField = null,
@@ -250,7 +270,7 @@ public Task<Result<PagedResult<ContentItemSummary>, AeroError>> GetAllAsync(stri
         AddQueryParameter(parameters, "filterField", filterField);
         AddQueryParameter(parameters, "filterValue", filterValue);
         var url =
-            $"{Uri.EscapeDataString(alias)}/reference-options?{string.Join("&", parameters)}";
+            $"reference-options/{targetContentTypeId.ToString(CultureInfo.InvariantCulture)}?{string.Join("&", parameters)}";
         return GetAsync<IReadOnlyList<ContentReferenceOption>>(url, ct);
     }
 
@@ -278,6 +298,28 @@ public Task<Result<PagedResult<ContentItemSummary>, AeroError>> GetAllAsync(stri
         AddQueryParameter(parameters, "search", search);
         return GetAsync<IReadOnlyList<CmsContentReferenceOption>>(
             $"reference-sources/{Uri.EscapeDataString(source)}/options?{string.Join("&", parameters)}",
+            ct);
+    }
+
+    /// <inheritdoc />
+    public Task<Result<IReadOnlyList<CmsContentReferenceSource>, AeroError>>
+        GetContentEntryReferenceSourcesAsync(CancellationToken ct = default) =>
+        GetAsync<IReadOnlyList<CmsContentReferenceSource>>("entry-reference-sources", ct);
+
+    /// <inheritdoc />
+    public Task<Result<IReadOnlyList<ContentEntryReferenceOption>, AeroError>>
+        GetContentEntryReferenceOptionsAsync(
+            string provider,
+            string? culture = null,
+            string? search = null,
+            int take = 50,
+            CancellationToken ct = default)
+    {
+        var parameters = new List<string> { $"take={Math.Clamp(take, 1, 100)}" };
+        AddQueryParameter(parameters, "culture", culture);
+        AddQueryParameter(parameters, "search", search);
+        return GetAsync<IReadOnlyList<ContentEntryReferenceOption>>(
+            $"entry-reference-sources/{Uri.EscapeDataString(provider)}/options?{string.Join("&", parameters)}",
             ct);
     }
 
@@ -365,6 +407,15 @@ public Task<Result<ContentItemDetail, AeroError>> ForkToCultureAsync(string alia
             request,
             ct);
 
+    public Task<Result<ContentLocalizationOperationResult, AeroError>> ApplyAiTranslationAsync(string alias, long id, ApplyContentItemAiTranslationRequest request, CancellationToken ct = default)
+        => PostAsync<ApplyContentItemAiTranslationRequest, ContentLocalizationOperationResult>($"{Uri.EscapeDataString(alias)}/{id}/translations/ai-apply", request, ct);
+
+    public Task<Result<ContentLocalizationOperationResult, AeroError>> ReviewTranslationAsync(string alias, long id, ReviewContentItemTranslationRequest request, CancellationToken ct = default)
+        => PostAsync<ReviewContentItemTranslationRequest, ContentLocalizationOperationResult>($"{Uri.EscapeDataString(alias)}/{id}/translations/review", request, ct);
+
+    public Task<Result<ContentLocalizationOperationResult, AeroError>> UpdateSharedFieldsAsync(string alias, long id, UpdateContentItemTranslationSharedFieldsRequest request, CancellationToken ct = default)
+        => PutAsync<UpdateContentItemTranslationSharedFieldsRequest, ContentLocalizationOperationResult>($"{Uri.EscapeDataString(alias)}/{id}/translations/shared-fields", request, ct);
+
     private static async Task<Result<bool, AeroError>> MapBoolResult(Task<Result<HttpResponseMessage, AeroError>> task)
     {
         var response = await task;
@@ -427,7 +478,8 @@ public record ContentTypeDetail(
     long Id = 0,
     ContentCardinality Cardinality = ContentCardinality.Collection,
     ContentStructure Structure = ContentStructure.Flat,
-    ContentHierarchyRules? HierarchyRules = null);
+    ContentHierarchyRules? HierarchyRules = null,
+    ContentLocalizationSettings? Localization = null);
 
 /// <summary>Request to create or update a content type definition.</summary>
 public record CreateContentTypeRequest(
@@ -444,7 +496,8 @@ public record CreateContentTypeRequest(
     ContentTypeScheduleConfig? ScheduleConfig,
     ContentCardinality Cardinality = ContentCardinality.Collection,
     ContentStructure Structure = ContentStructure.Flat,
-    ContentHierarchyRules? HierarchyRules = null);
+    ContentHierarchyRules? HierarchyRules = null,
+    ContentLocalizationSettings? Localization = null);
 
 /// <summary>Summary information for a content item.</summary>
 public record ContentItemSummary(
@@ -460,7 +513,10 @@ public record ContentItemSummary(
     long? TranslationGroupId,
     long? SourceItemId,
     long? ParentId = null,
-    int SortOrder = 0);
+    int SortOrder = 0,
+    ContentTranslationProvenance? TranslationProvenance = null,
+    ContentTranslationReview? TranslationReview = null,
+    int? TranslationGroupRevision = null);
 
 /// <summary>A bounded manager-facing option for a content reference field.</summary>
 public sealed record ContentReferenceOption(
@@ -485,7 +541,12 @@ public record ContentItemDetail(
     long? TranslationGroupId,
     long? SourceItemId,
     long? ParentId = null,
-    int SortOrder = 0);
+    int SortOrder = 0,
+    ContentTranslationProvenance? TranslationProvenance = null,
+    ContentTranslationReview? TranslationReview = null,
+    int? TranslationGroupRevision = null,
+    long StorageVersion = 0,
+    long? TranslationGroupStorageVersion = null);
 
 /// <summary>Request to create or update a content item.</summary>
 public record CreateContentItemRequest(
@@ -501,7 +562,43 @@ public record CreateContentItemRequest(
 /// <summary>
 /// Represents a record for ForkContentItemCultureRequest.
 /// </summary>
-public record ForkContentItemCultureRequest(string Culture, string Slug);
+public record ForkContentItemCultureRequest(
+    string Culture,
+    string Slug,
+    long? ExpectedGroupStorageVersion = null,
+    long? ExpectedTargetStorageVersion = null,
+    long? ExpectedSourceStorageVersion = null);
+
+/// <summary>Applies AI-translated fields to an existing culture variant with revision fencing.</summary>
+public sealed record ApplyContentItemAiTranslationRequest(
+    long TargetItemId,
+    int SourceVersionNumber,
+    int ExpectedTargetVersionNumber,
+    string SourceCulture,
+    string TargetCulture,
+    IReadOnlyDictionary<string, JsonElement> TranslatedFields,
+    string ProviderId,
+    string Model,
+    long? ExpectedSourceStorageVersion = null,
+    long? ExpectedTargetStorageVersion = null,
+    long? ExpectedGroupStorageVersion = null);
+
+/// <summary>Records a human translation review against current source and target versions.</summary>
+public sealed record ReviewContentItemTranslationRequest(
+    long TargetItemId,
+    int SourceVersionNumber,
+    int TargetVersionNumber,
+    bool Approved,
+    string? Notes = null,
+    long? ExpectedSourceStorageVersion = null,
+    long? ExpectedTargetStorageVersion = null,
+    long? ExpectedGroupStorageVersion = null);
+
+public sealed record UpdateContentItemTranslationSharedFieldsRequest(
+    long TranslationGroupId,
+    long ExpectedGroupStorageVersion,
+    int ExpectedGroupRevision,
+    IReadOnlyDictionary<string, JsonElement> SharedFields);
 
 /// <summary>One immutable manager-facing node in a bounded content hierarchy.</summary>
 public sealed record ContentHierarchyTreeNode(

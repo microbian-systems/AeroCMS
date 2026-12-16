@@ -1,5 +1,4 @@
 using Aero.Models.Entities;
-using Aero.Core.Identity;
 using AeroDB.Sable;
 using AeroDB.AspNetIdentity;
 using Microsoft.AspNetCore.Identity;

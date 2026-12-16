@@ -9,10 +9,6 @@
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="JoeShook.ZiggyCreatures.FusionCache.Metrics.Core" />
-    <PackageReference Include="Microsoft.Extensions.Caching.Abstractions" />
-    <PackageReference Include="Microsoft.Extensions.Configuration.Abstractions" />
-    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
     <PackageReference Include="Microsoft.Garnet" />
     <PackageReference Include="Microsoft.Orleans.Analyzers">
       <PrivateAssets>all</PrivateAssets>
@@ -55,5 +51,14 @@
     <ProjectReference Include="..\..\AeroDB\src\AeroDB.Sable\AeroDB.Sable.csproj" />
     <ProjectReference Include="..\..\AeroDB\surrealdb.net\SurrealDb.Embedded.SurrealKv\SurrealDb.Embedded.SurrealKv.csproj" />
     <ProjectReference Include="..\Aero.Cms.Core\Aero.Cms.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(OS)' == 'Windows_NT'">
+    <Content Include="..\..\AeroDB\surrealdb.net\rust-embedded\target\x86_64-pc-windows-msvc\release\surreal_surrealkv.dll"
+             Link="surreal_surrealkv.dll"
+             TargetPath="surreal_surrealkv.dll"
+             CopyToOutputDirectory="PreserveNewest"
+             Pack="true"
+             PackagePath="runtimes\win-x64\native\"
+             Condition="Exists('..\..\AeroDB\surrealdb.net\rust-embedded\target\x86_64-pc-windows-msvc\release\surreal_surrealkv.dll')" />
   </ItemGroup>
 </Project>

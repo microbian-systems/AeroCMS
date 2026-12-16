@@ -1,7 +1,11 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Aero.Cms.Abstractions.Content;
+using Aero.Cms.Abstractions.Content.Serialization;
+using Aero.Cms.Abstractions.Content.Views;
+using Aero.Cms.Html;
 using FluentValidation;
+using Ganss.Xss;
 
 namespace Aero.Cms.Core.Content.Services;
 
@@ -33,6 +37,45 @@ public sealed class TextFieldValidator : IContentFieldValidator
 
         if (field.Settings.TryGetValue("minLength", out var minElement) && minElement.TryGetInt32(out var min) && value.Length < min)
             context.AddFailure(field.Name, $"{field.Label ?? field.Name} must be at least {min} characters.");
+    }
+}
+
+/// <summary>
+/// Validates canonical rich-text HTML and rejects markup that the configured allowlist would change.
+/// </summary>
+public sealed class RichTextFieldValidator : IContentFieldValidator
+{
+    private readonly IHtmlSanitizer htmlSanitizer = RichTextHtmlSanitizer.Create();
+
+    /// <inheritdoc />
+    public string FieldType => ContentFieldTypes.RichText;
+
+    /// <inheritdoc />
+    public void ValidateElement(
+        ContentFieldDefinition field,
+        JsonElement element,
+        ContentValidationMode mode,
+        ValidationContext<ContentItem> context)
+    {
+        if (element.ValueKind != JsonValueKind.String)
+        {
+            context.AddFailure(field.Name, $"{field.Label ?? field.Name} must be rich-text HTML.");
+            return;
+        }
+
+        var value = element.GetString() ?? string.Empty;
+        if (!string.Equals(value, htmlSanitizer.Sanitize(value), StringComparison.Ordinal))
+        {
+            context.AddFailure(field.Name, $"{field.Label ?? field.Name} contains unsupported or unsafe HTML.");
+            return;
+        }
+
+        if (field.Settings.TryGetValue("maxLength", out var maxElement)
+            && maxElement.TryGetInt32(out var max)
+            && value.Length > max)
+        {
+            context.AddFailure(field.Name, $"{field.Label ?? field.Name} must be {max} characters or fewer.");
+        }
     }
 }
 
@@ -185,7 +228,7 @@ public sealed class ReferenceFieldValidator : IContentFieldValidator
     /// <remarks>
     /// When <c>allowMultiple</c> is JSON <see langword="true"/>, the value must be an array
     /// of strings parseable as <see cref="long"/>. Otherwise one parseable string is required.
-    /// The optional <c>targetContentType</c> setting is read but is not enforced.
+    /// Target content-type IDs are resolved by the asynchronous validator.
     /// </remarks>
     public void ValidateElement(ContentFieldDefinition field, JsonElement element, ContentValidationMode mode, ValidationContext<ContentItem> context)
     {
@@ -195,10 +238,12 @@ public sealed class ReferenceFieldValidator : IContentFieldValidator
             return;
         }
 
-        var targetContentType = field.Settings.TryGetValue("targetContentType", out var target)
-            && target.ValueKind == JsonValueKind.String
-                ? target.GetString()
-                : null;
+        if (IsContentEntryReference(field))
+        {
+            ValidateContentEntryReference(field, element, mode, context);
+            return;
+        }
+
         var isRequired = field.Required && mode == ContentValidationMode.Publish;
 
         if (field.Settings.TryGetValue("allowMultiple", out var multiple)
@@ -287,6 +332,42 @@ public sealed class ReferenceFieldValidator : IContentFieldValidator
         }
     }
 
+    private static void ValidateContentEntryReference(
+        ContentFieldDefinition field,
+        JsonElement element,
+        ContentValidationMode mode,
+        ValidationContext<ContentItem> context)
+    {
+        if (element.ValueKind == JsonValueKind.Null)
+        {
+            if (field.Required && mode == ContentValidationMode.Publish)
+                context.AddFailure(field.Name, $"{field.Label ?? field.Name} is required.");
+            return;
+        }
+
+        ContentEntryKey? key;
+        try
+        {
+            key = element.Deserialize(ContentJsonContext.Default.ContentEntryKey);
+        }
+        catch (JsonException)
+        {
+            key = null;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object || key is not { IsValid: true })
+        {
+            context.AddFailure(field.Name, $"{field.Label ?? field.Name} must select a valid content entry.");
+            return;
+        }
+
+        var allowedProviders = GetAllowedProviders(field);
+        if (allowedProviders.Count > 0 && !allowedProviders.Contains(key.Value.Provider, StringComparer.OrdinalIgnoreCase))
+        {
+            context.AddFailure(field.Name, $"{field.Label ?? field.Name} uses an unsupported content-entry provider.");
+        }
+    }
+
     internal static bool IsCmsDocumentReference(ContentFieldDefinition field) =>
         field.Settings.TryGetValue(
             ReferenceContentFieldSettings.TargetKind,
@@ -295,6 +376,16 @@ public sealed class ReferenceFieldValidator : IContentFieldValidator
         && string.Equals(
             targetKind.GetString(),
             ReferenceContentFieldSettings.TargetKindCmsDocument,
+            StringComparison.Ordinal);
+
+    internal static bool IsContentEntryReference(ContentFieldDefinition field) =>
+        field.Settings.TryGetValue(
+            ReferenceContentFieldSettings.TargetKind,
+            out var targetKind)
+        && targetKind.ValueKind == JsonValueKind.String
+        && string.Equals(
+            targetKind.GetString(),
+            ReferenceContentFieldSettings.TargetKindContentEntry,
             StringComparison.Ordinal);
 
     internal static IReadOnlyList<string> GetAllowedSources(
@@ -308,6 +399,21 @@ public sealed class ReferenceFieldValidator : IContentFieldValidator
                 .Select(value => value.GetString())
                 .Where(value => !string.IsNullOrWhiteSpace(value))
                 .Select(value => value!)
+                .ToArray()
+            : [];
+
+    internal static IReadOnlyList<string> GetAllowedProviders(
+        ContentFieldDefinition field) =>
+        field.Settings.TryGetValue(
+            ReferenceContentFieldSettings.AllowedProviders,
+            out var providers)
+        && providers.ValueKind == JsonValueKind.Array
+            ? providers.EnumerateArray()
+                .Where(value => value.ValueKind == JsonValueKind.String)
+                .Select(value => value.GetString()?.Trim())
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .Select(value => value!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray()
             : [];
 }

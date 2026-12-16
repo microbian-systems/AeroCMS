@@ -1,5 +1,4 @@
 ﻿using Aero.Cms.Modules.Setup;
-using Aero.Core.Identity;
 using Aero.Models.Entities;
 using FluentAssertions;
 using Microsoft.AspNetCore.Identity;

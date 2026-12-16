@@ -28,6 +28,7 @@ public static void MapContentTypesApi(this IEndpointRouteBuilder app)
             .RequireAuthorization();
 
         group.MapGet("/", ListContentTypes).RequireAuthorization("site:read").WithName("ListContentTypes");
+        group.MapGet("/id/{id:long}", GetContentTypeById).RequireAuthorization("site:read").WithName("GetContentTypeById");
         group.MapGet("/{alias}", GetContentTypeByAlias).RequireAuthorization("site:read").WithName("GetContentTypeByAlias");
         group.MapPost("/", CreateContentType).RequireAuthorization("site:create").WithName("CreateContentType");
         group.MapPut("/{alias}", UpdateContentType).RequireAuthorization("site:update").WithName("UpdateContentType");
@@ -119,6 +120,25 @@ public static void MapContentTypesApi(this IEndpointRouteBuilder app)
         }
     }
 
+    private static async Task<IResult> GetContentTypeById(
+        long id,
+        [FromServices] IContentTypeService contentTypeService,
+        [FromServices] ISiteContext siteContext,
+        CancellationToken ct)
+    {
+        if (siteContext.SiteId <= 0)
+            return MissingSite();
+
+        var type = await contentTypeService.GetByIdAsync(siteContext.SiteId, id, ct);
+        return type is Result<ContentTypeDefinition, AeroError>.Ok ok
+            ? TypedResults.Ok(new ContentTypeDetail(
+                ok.Value.Alias, ok.Value.Name, ok.Value.Description, ok.Value.Category,
+                ok.Value.Icon, ok.Value.AllowPublicUrl, ok.Value.IncludeInSearch, ok.Value.IncludeInPublicAi,
+                ok.Value.Fields, ok.Value.ScribanTemplate, ok.Value.ScheduleConfig, ok.Value.Id,
+                ok.Value.Cardinality, ok.Value.Structure, ok.Value.HierarchyRules, ok.Value.Localization))
+            : TypedResults.NotFound();
+    }
+
     /// <summary>
     /// Creates a content-type definition under the current site.
     /// </summary>
@@ -151,6 +171,7 @@ public static void MapContentTypesApi(this IEndpointRouteBuilder app)
                 AllowPublicUrl = request.AllowPublicUrl,
                 IncludeInSearch = request.IncludeInSearch,
                 IncludeInPublicAi = request.IncludeInPublicAi,
+                Localization = request.Localization ?? new(),
                 FieldsJson = JsonSerializer.Serialize(
                     request.Fields.ToList(),
                     ContentJsonContext.Default.ListContentFieldDefinition),
@@ -214,6 +235,7 @@ public static void MapContentTypesApi(this IEndpointRouteBuilder app)
             existing.AllowPublicUrl = request.AllowPublicUrl;
             existing.IncludeInSearch = request.IncludeInSearch;
             existing.IncludeInPublicAi = request.IncludeInPublicAi;
+            existing.Localization = request.Localization ?? new();
             existing.FieldsJson = JsonSerializer.Serialize(
                 request.Fields.ToList(),
                 ContentJsonContext.Default.ListContentFieldDefinition);
@@ -259,7 +281,20 @@ public static void MapContentTypesApi(this IEndpointRouteBuilder app)
                 return MissingSite();
 
             var deleted = await contentTypeActor.DeleteAsync(siteId, alias, ct);
-            return deleted ? TypedResults.NoContent() : TypedResults.NotFound();
+            return deleted switch
+            {
+                Result<bool, AeroError>.Ok { Value: true } => TypedResults.NoContent(),
+                Result<bool, AeroError>.Ok => TypedResults.NotFound(),
+                Result<bool, AeroError>.Failure { Error: AeroError.Conflict } conflict => TypedResults.Conflict(new ProblemDetails
+                {
+                    Title = "Content type is referenced",
+                    Detail = conflict.Error.ToString(),
+                    Status = StatusCodes.Status409Conflict
+                }),
+                Result<bool, AeroError>.Failure { Error: AeroError.NotFound } => TypedResults.NotFound(),
+                Result<bool, AeroError>.Failure failure => TypedResults.Problem(failure.Error.ToString()),
+                _ => TypedResults.Problem("Unexpected content-type delete result.")
+            };
         }
         catch (Exception ex)
         {
@@ -287,7 +322,8 @@ public static void MapContentTypesApi(this IEndpointRouteBuilder app)
             Id: vm.Id,
             Cardinality: vm.Cardinality,
             Structure: vm.Structure,
-            HierarchyRules: vm.HierarchyRules);
+            HierarchyRules: vm.HierarchyRules,
+            Localization: vm.Localization);
     }
 
     /// <summary>

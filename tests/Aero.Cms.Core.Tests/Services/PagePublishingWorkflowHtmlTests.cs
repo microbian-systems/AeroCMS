@@ -102,7 +102,7 @@ public sealed class PagePublishingWorkflowHtmlTests
         await harness.Session.SaveChangesAsync();
         var referenceValidator = Substitute.For<IContentCompositionReferenceValidator>();
         referenceValidator.ValidateAsync(
-                page.SiteId,
+                Arg.Any<Aero.Cms.Abstractions.Content.Views.ContentViewScope>(),
                 Arg.Any<string>(),
                 Arg.Any<PageCompositionDocument>(),
                 ContentReferenceValidationMode.Publishing,
@@ -143,6 +143,67 @@ public sealed class PagePublishingWorkflowHtmlTests
         restored!.PublicationState.ShouldBe(ContentPublicationState.Draft);
         restored.PublishedVersion.ShouldBe(0);
         restored.PublishedContent.ShouldBeNull();
+    }
+
+    [Test]
+    public async Task PublishNowAsync_WithAuthorizedSite_Uses_explicit_route_scope()
+    {
+        await using var harness = new SableTestHarness()
+            .WithSchema<PageDocument>(SchemaMode.Flexible);
+        await harness.InitializeAsync();
+        var page = CreatePage(9_212, CreateValidContent("Bootstrap publish"));
+        harness.Session.Store(page);
+        await harness.Session.SaveChangesAsync();
+        var routeValidator = Substitute.For<IPageRouteTemplateValidator>();
+        routeValidator.ValidateDraftAsync(Arg.Any<PageDocument>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Result<bool, AeroError>>(
+                new Result<bool, AeroError>.Failure(
+                    AeroError.NotFoundError("No request site is selected."))));
+        routeValidator.ValidateDraftForSiteAsync(
+                Arg.Is<PageDocument>(candidate => candidate.Id == page.Id && candidate.SiteId == page.SiteId),
+                page.SiteId,
+                Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Result<bool, AeroError>>(
+                new Result<bool, AeroError>.Ok(true)));
+        var service = CreateService(harness.Session, routeTemplateValidator: routeValidator);
+
+        var result = await service.PublishNowAsync(page.Id, authorizedSiteId: page.SiteId);
+
+        result.IsSuccess.ShouldBeTrue();
+        await routeValidator.Received(1).ValidateDraftForSiteAsync(
+            Arg.Is<PageDocument>(candidate => candidate.Id == page.Id && candidate.SiteId == page.SiteId),
+            page.SiteId,
+            Arg.Any<CancellationToken>());
+        await routeValidator.DidNotReceive().ValidateDraftAsync(
+            Arg.Any<PageDocument>(),
+            Arg.Any<CancellationToken>());
+    }
+
+    [Test]
+    public async Task PublishBatchAsync_WithAuthorizedSite_Uses_explicit_route_scope()
+    {
+        await using var harness = new SableTestHarness()
+            .WithSchema<PageDocument>(SchemaMode.Flexible);
+        await harness.InitializeAsync();
+        var page = CreatePage(9_213, CreateValidContent("Bootstrap batch"));
+        harness.Session.Store(page);
+        await harness.Session.SaveChangesAsync();
+        var routeValidator = Substitute.For<IPageRouteTemplateValidator>();
+        routeValidator.ValidateDraftForSiteAsync(
+                Arg.Is<PageDocument>(candidate => candidate.Id == page.Id && candidate.SiteId == page.SiteId),
+                page.SiteId,
+                Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<Result<bool, AeroError>>(
+                new Result<bool, AeroError>.Ok(true)));
+        var service = CreateService(harness.Session, routeTemplateValidator: routeValidator);
+
+        var result = await service.PublishBatchAsync([page.Id], page.SiteId);
+
+        result.IsSuccess.ShouldBeTrue();
+        await routeValidator.Received(1).ValidateDraftForSiteAsync(
+            Arg.Is<PageDocument>(candidate => candidate.Id == page.Id && candidate.SiteId == page.SiteId),
+            page.SiteId,
+            Arg.Any<CancellationToken>());
     }
 
     [Test]
@@ -468,8 +529,19 @@ public sealed class PagePublishingWorkflowHtmlTests
 
     private static PagePublishingWorkflowService CreateService(
         IDocumentSession session,
-        IContentCompositionReferenceValidator? referenceValidator = null)
+        IContentCompositionReferenceValidator? referenceValidator = null,
+        IPageRouteTemplateValidator? routeTemplateValidator = null)
     {
+        var renderer = Substitute.For<IPageRenderer>();
+        renderer.Descriptor.Returns(new PageRendererDescriptor(
+            PageRendererIds.AeroComposition,
+            "Aero",
+            PageEditorKinds.VisualComposition,
+            SupportsFragments: true,
+            IsExperimental: false));
+        var registry = Substitute.For<IPageRendererRegistry>();
+        registry.Resolve(PageRendererIds.AeroComposition)
+            .Returns(new Result<IPageRenderer>.Ok(renderer));
         var catalog = HtmlElementCatalog.CreateDefault();
         var contentPolicy = new HtmlContentModelPolicy(catalog);
         var attributePolicy = new HtmlAttributePolicy();
@@ -480,7 +552,9 @@ public sealed class PagePublishingWorkflowHtmlTests
             new NativeCssStyleCompiler(),
             CreateStyleProfileResolver(),
             NullLogger<PagePublishingWorkflowService>.Instance,
-            referenceValidator);
+            referenceValidator,
+            pageRendererRegistry: registry,
+            routeTemplateValidator: routeTemplateValidator);
     }
 
     private static PagePublishingWorkflowService CreateSourceService(
@@ -489,6 +563,13 @@ public sealed class PagePublishingWorkflowHtmlTests
         IPageRenderer renderer,
         IPageContentQueryResolver queryResolver)
     {
+        renderer.Descriptor.Returns(new PageRendererDescriptor(
+            PageRendererIds.Scriban,
+            "Scriban",
+            PageEditorKinds.Source,
+            SupportsFragments: true,
+            IsExperimental: false,
+            SourceLanguage: "liquid"));
         var registry = Substitute.For<IPageRendererRegistry>();
         registry.Resolve(PageRendererIds.Scriban)
             .Returns(new Result<IPageRenderer>.Ok(renderer));

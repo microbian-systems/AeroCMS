@@ -9,6 +9,8 @@ public static class LocalExternalMemberAuthentication
     public const string ActivationRateLimitPolicy = "AeroCms.ExternalMembers.Local.Activation";
     public const string LoginRateLimitPolicy = "AeroCms.ExternalMembers.Local.Login";
     public const string PasswordResetRateLimitPolicy = "AeroCms.ExternalMembers.Local.PasswordReset";
+    public const string TokenRateLimitPolicy = "AeroCms.ExternalMembers.Local.Token";
+    public const string JwtEnabledConfigurationKey = "AeroCms:ExternalMemberJwt:Enabled";
 }
 
 /// <summary>Recognizes providers permitted on a local external-member session.</summary>
@@ -34,6 +36,27 @@ public sealed record ActivateLocalExternalMemberInvitationRequest(
     string Password,
     string? DisplayName,
     string ReturnPath);
+
+/// <summary>
+/// Confirms invitation-bound local credentials without issuing an external-member session.
+/// This is intentionally separate from activation and login so ordinary sign-in always mints its session.
+/// </summary>
+public sealed record ConfirmLocalExternalMemberInvitationRequest(
+    long TenantId,
+    long SiteId,
+    string InvitationHandle,
+    string Email,
+    string Password,
+    string? DisplayName);
+
+/// <summary>Minimal identity evidence returned after invitation-bound credential confirmation.</summary>
+public sealed record LocalExternalMemberConfirmationReceipt(
+    long ExternalMemberId,
+    long ExternalIdentityLinkId,
+    long TenantId,
+    long SiteId,
+    string Provider,
+    long SecurityVersion);
 
 public sealed record LoginLocalExternalMemberRequest(
     long TenantId,
@@ -70,6 +93,10 @@ public interface ILocalExternalMemberAuthenticationService
 
     Task<Result<ExternalMemberIssuanceReceipt, AeroError>> ActivateInvitationAsync(
         ActivateLocalExternalMemberInvitationRequest request,
+        CancellationToken cancellationToken = default);
+
+    Task<Result<LocalExternalMemberConfirmationReceipt, AeroError>> ConfirmInvitationCredentialsAsync(
+        ConfirmLocalExternalMemberInvitationRequest request,
         CancellationToken cancellationToken = default);
 
     Task<Result<ExternalMemberIssuanceReceipt, AeroError>> LoginAsync(
