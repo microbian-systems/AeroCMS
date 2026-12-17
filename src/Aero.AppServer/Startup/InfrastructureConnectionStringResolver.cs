@@ -53,7 +53,10 @@ public sealed class InfrastructureConnectionStringResolver(IConfiguration config
     /// database or cache infrastructure. Local plaintext connection values can be replaced in the
     /// environment-specific appsettings file with protected references as a side effect of resolution.
     /// </remarks>
-    public ResolvedInfrastructureSettings Resolve()
+    public ResolvedInfrastructureSettings Resolve() => Resolve(null);
+
+    /// <summary>Resolves infrastructure with the supplied host bootstrap secret manager, when configured.</summary>
+    public ResolvedInfrastructureSettings Resolve(ISecretManager? hostSecretManager)
     {
         var bootstrap = configuration.GetSection("AeroCms:Bootstrap");
         var hasBootstrap = bootstrap.GetValue<bool?>("HasBootstrapConfig") ?? false;
@@ -81,7 +84,7 @@ public sealed class InfrastructureConnectionStringResolver(IConfiguration config
             AeroAppServerConstants.SableDatabase,
             "database name");
 
-        var secretManager = DataProtectionCertificateBootstrapper.CreateSecretManager(configuration);
+        var secretManager = hostSecretManager ?? DataProtectionCertificateBootstrapper.CreateSecretManager(configuration);
         var db = ResolveDatabase(databaseMode, secretProvider, infrastructure, secretManager);
         var cache = ResolveCache(cacheMode, secretProvider, infrastructure, secretManager);
         var databaseUnauthenticated = infrastructure.GetValue<bool?>("DatabaseUnauthenticated") ?? false;

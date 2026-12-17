@@ -52,31 +52,14 @@ public override Task StartAsync(CancellationToken cancellationToken)
     {
         const int port = AeroAppServerConstants.CachePort;
 
-        // 1. Define your limits in bytes/counts
-        var indexSize = 128 * 1024 * 1024;       // 128 MB (Main Index)
-        var memorySize = 128 * 1024 * 1024;     // 128 MB (Main Log)
-        var objIndexSize = 32 * 1024 * 1024;    // 32 MB (Object Index)
-        var objLogSize = 32 * 1024 * 1024;      // 32 MB (Object Log)
-        var objHeapSize = 32 * 1024 * 1024;     // 32 MB (Object Heap)
-
-        // 2. Configure the server options
         var options = new GarnetServerOptions
         {
-            IndexSize = indexSize.ToString(),
-            IndexMaxSize = (indexSize * 2).ToString(),
-            MemorySize = memorySize.ToString(),
-            ObjectStoreIndexSize = objIndexSize.ToString(),
-            // Log memory for objects is defined by size in bytes
-            ObjectStoreLogMemorySize = objLogSize.ToString(), 
-            ObjectStoreHeapMemorySize = objHeapSize.ToString(),
-            
-            // Optional: Smaller page size helps rotation in low-memory environments
-            PageSize = "4m", 
-            ObjectStorePageSize = "4m",
-            
-            // If you don't need complex types (Lists, Sets), uncomment the next line:
-            // DisableObjects = true 
-            EndPoints = new IPEndPoint[] { new IPEndPoint(IPAddress.Loopback, port) }
+            IndexMemorySize = "128m",
+            IndexMaxMemorySize = "256m",
+            // Garnet 2 uses a single log budget for inline and heap values.
+            LogMemorySize = "192m",
+            PageSize = "4m",
+            EndPoints = [new IPEndPoint(IPAddress.Loopback, port)]
         };
 
         server = new GarnetServer(options);

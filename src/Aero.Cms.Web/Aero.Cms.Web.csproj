@@ -3,6 +3,8 @@
 
 	<PropertyGroup>
 		<OutputType>exe</OutputType>
+		<AeroCmsWebTargetFramework Condition="'$(AeroCmsWebTargetFramework)' == ''">net11.0</AeroCmsWebTargetFramework>
+		<TargetFramework>$(AeroCmsWebTargetFramework)</TargetFramework>
 		<InterceptorsNamespaces>$(InterceptorsNamespaces);Microsoft.AspNetCore.OpenApi.Generated</InterceptorsNamespaces>
     <BlazorDisableThrowNavigationException>true</BlazorDisableThrowNavigationException>
     <EnableDefaultTypeScriptItems>false</EnableDefaultTypeScriptItems>
@@ -356,12 +358,12 @@
 	  <ProjectReference Include="..\Aero.Cms.Web.Client\Aero.Cms.Web.Client.csproj" />
   </ItemGroup>
 
-  <Target Name="AeroCompileWebTypeScriptBeforeStaticWebAssets" BeforeTargets="DefineStaticWebAssets;ResolveProjectStaticWebAssets" Condition="Exists('$(MSBuildProjectDirectory)\tsconfig.json')">
+  <Target Name="AeroCompileWebTypeScriptBeforeStaticWebAssets" BeforeTargets="DefineStaticWebAssets;ResolveProjectStaticWebAssets" Condition="Exists('$(MSBuildProjectDirectory)/tsconfig.json')">
     <PropertyGroup>
       <AeroTscToolExe Condition="'$(TscToolExe)' != ''">$(TscToolExe)</AeroTscToolExe>
       <AeroTscToolExe Condition="'$(AeroTscToolExe)' == ''">node</AeroTscToolExe>
     </PropertyGroup>
-    <Exec Command="&quot;$(AeroTscToolExe)&quot; &quot;$(TSJavaScriptFile)&quot; -p &quot;$(MSBuildProjectDirectory)\tsconfig.json&quot;" />
+    <Exec Command="&quot;$(AeroTscToolExe)&quot; &quot;$(TSJavaScriptFile)&quot; -p &quot;$(MSBuildProjectDirectory)/tsconfig.json&quot;" />
   </Target>
 
   <ItemGroup>

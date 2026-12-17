@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
@@ -19,7 +19,7 @@
     <PackageReference Include="Marten.AspNetCore" />
     <PackageReference Include="WolverineFx.Marten" />
     <PackageReference Include="Weasel.Postgresql" />
-    <PackageReference Include="MysticMind.PostgresEmbed" VersionOverride="4.0.0" />
+    <PackageReference Include="MysticMind.PostgresEmbed" VersionOverride="5.3.0" />
   </ItemGroup>
 
   <!--

@@ -40,12 +40,22 @@ public static class SetupAppFactory
     /// Creating the application may create or load a data-protection certificate and key
     /// ring. The setup host intentionally omits runtime database, Orleans, and Identity services.
     /// </remarks>
-    public static async Task<WebApplication> CreateSetupAppAsync(
+    public static Task<WebApplication> CreateSetupAppAsync(
         string[] args,
         IConfiguration earlyConfig,
         string contentRootPath,
         string environmentName,
         IFileProvider webRootFileProvider)
+        => CreateSetupAppAsync(args, earlyConfig, contentRootPath, environmentName, webRootFileProvider, null);
+
+    /// <summary>Creates the setup host with explicitly selected browser and bootstrap-secret protection.</summary>
+    public static async Task<WebApplication> CreateSetupAppAsync(
+        string[] args,
+        IConfiguration earlyConfig,
+        string contentRootPath,
+        string environmentName,
+        IFileProvider webRootFileProvider,
+        AeroHostDataProtection? hostProtection)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(contentRootPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(environmentName);
@@ -74,7 +84,14 @@ public static class SetupAppFactory
         var env = builder.Environment;
 
         // Configure Data Protection with shared settings (same as main app will use)
-        ConfigureDataProtection(services, config);
+        if (hostProtection is null)
+        {
+            ConfigureDataProtection(services, config);
+        }
+        else
+        {
+            hostProtection.RegisterProviders(services);
+        }
 
         // Add minimal logging
         services.AddLogging(logging =>

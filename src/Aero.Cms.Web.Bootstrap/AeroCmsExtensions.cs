@@ -196,7 +196,8 @@ public static class AeroCmsExtensions
             configureGrains: options.ConfigureGrains,
             configureAeroLogging: configureAeroLogging);
 
-        var resolvedInfrastructure = new InfrastructureConnectionStringResolver(config).Resolve();
+        var resolvedInfrastructure = new InfrastructureConnectionStringResolver(config)
+            .Resolve(AeroHostDataProtection.Find(services)?.SecretManager);
         PublishResolvedInfrastructure(config, resolvedInfrastructure);
 
         services.AddControllersWithViews();

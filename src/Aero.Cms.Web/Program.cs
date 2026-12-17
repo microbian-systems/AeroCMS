@@ -4,6 +4,7 @@ using Aero.Cms.Modules.Identity;
 using Aero.Cms.Web.Bootstrap;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -23,9 +24,26 @@ builder.Services.AddAuthorization(authorization =>
         .Build();
 });
 
+var configuredSettingsDirectory = builder.Configuration["AeroCms:Configuration:SettingsDirectory"];
+var setupSettingsDirectory = string.IsNullOrWhiteSpace(configuredSettingsDirectory)
+    ? builder.Environment.ContentRootPath
+    : Path.GetFullPath(configuredSettingsDirectory, builder.Environment.ContentRootPath);
+if (Path.GetRelativePath(builder.Environment.ContentRootPath, setupSettingsDirectory) != ".")
+{
+    Directory.CreateDirectory(setupSettingsDirectory);
+    var persistedSettingsPath = Path.Combine(setupSettingsDirectory, $"appsettings.{builder.Environment.EnvironmentName}.json");
+    var sources = builder.Configuration.Sources;
+    builder.Configuration.AddJsonFile(persistedSettingsPath, optional: true, reloadOnChange: false);
+    var persistedSource = sources[^1];
+    sources.RemoveAt(sources.Count - 1);
+    var operatorOverrides = sources.ToList().FindLastIndex(source =>
+        source is EnvironmentVariablesConfigurationSource { Prefix: null or "" });
+    sources.Insert(operatorOverrides < 0 ? sources.Count : operatorOverrides, persistedSource);
+}
+
 await builder
     .AddAeroCms(AeroCmsDefaultCatalog.Catalog)
-    .WithSetupSettingsDirectory(builder.Environment.ContentRootPath)
+    .WithSetupSettingsDirectory(setupSettingsDirectory)
     .RegisterHostAsync<Program>();
 builder.Services.AddAeroCommerceClient();
 
