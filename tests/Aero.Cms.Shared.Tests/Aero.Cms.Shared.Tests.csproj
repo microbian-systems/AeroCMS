@@ -17,6 +17,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Aero.Cms.Shared\Aero.Cms.Shared.csproj" />
+    <!-- Editor serialization loads Sable's runtime dependencies through a private Core reference. -->
+    <ProjectReference Include="..\..\AeroDB\src\AeroDB.Sable\AeroDB.Sable.csproj" PrivateAssets="all" />
   </ItemGroup>
 
 </Project>
