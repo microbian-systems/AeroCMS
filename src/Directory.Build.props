@@ -71,7 +71,8 @@
 	</PropertyGroup>
 
 	<PropertyGroup Label="Package information">
-		<Version>0.0.9.4-alpha</Version>
+		<VersionPrefix>0.0.10</VersionPrefix>
+		<VersionSuffix>alpha.1</VersionSuffix>
 		<Authors>Aero Cms</Authors>
 		<Company>Microbian Systems</Company>
 		<Copyright>Copyright (c) 2025 Microbians</Copyright>
@@ -87,8 +88,8 @@
 	</ItemGroup>
 
 	<PropertyGroup>
-		<PackageProjectUrl>https://github.com/microbian-systems/Aero.core</PackageProjectUrl>
-		<RepositoryUrl>https://github.com/microbian-systems/Aero.core</RepositoryUrl>
+		<PackageProjectUrl>https://github.com/microbian-systems/AeroCMS</PackageProjectUrl>
+		<RepositoryUrl>https://github.com/microbian-systems/AeroCMS</RepositoryUrl>
 		<RepositoryType>git</RepositoryType>
 		<PublishRepositoryUrl>true</PublishRepositoryUrl>
 		<IncludeSymbols>true</IncludeSymbols>
@@ -128,4 +129,12 @@
 		<Error Text="Artifact-mode AeroCMS browser builds cannot use a caller-supplied ArtifactsProjectName. The browser instance derives a unique per-project name to keep it isolated from server and other browser builds." />
 	</Target>
 
+  <!-- Use the SDK's source revision in the host's runtimeconfig as well as the assembly. -->
+  <Target Name="StampHostBuildIdentity" BeforeTargets="_GenerateRuntimeConfigurationFilesInputCache"
+          DependsOnTargets="InitializeSourceControlInformation" Condition="'$(OutputType)' == 'Exe'">
+    <ItemGroup>
+      <RuntimeHostConfigurationOption Include="Microbians.Version" Value="$(Version)" />
+      <RuntimeHostConfigurationOption Include="Microbians.Revision" Value="$(SourceRevisionId)" Condition="'$(SourceRevisionId)' != ''" />
+    </ItemGroup>
+  </Target>
 </Project>

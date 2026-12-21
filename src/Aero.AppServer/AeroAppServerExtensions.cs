@@ -28,6 +28,19 @@ namespace Aero.AppServer;
 /// </summary>
 public static class AeroAppServerExtensions
 {
+    private static readonly object TickerOptionsKey = new();
+
+    /// <summary>Configure the host's single scheduler before TickerQ binds its runtime partition.</summary>
+    public static IHostApplicationBuilder ConfigureAeroTickerQ(this IHostApplicationBuilder builder,
+        Action<TickerOptionsBuilder<TimeTickerEntity, CronTickerEntity>> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        if (builder.Services.Any(d => d.ServiceType == typeof(SchedulerOptionsBuilder))
+            || !builder.Properties.TryAdd(TickerOptionsKey, configure))
+            throw new InvalidOperationException("Configure AeroCMS TickerQ once, before application server registration.");
+        return builder;
+    }
+
     /// <summary>
     /// Adds Aero application server services (Orleans, AeroDB, TickerQ, Wolverine).
     /// Wolverine handler and grain assembly discovery are driven by source-generated
@@ -123,6 +136,9 @@ public static class AeroAppServerExtensions
                     declareCron(crons);
                 }
             });
+
+            if (builder.Properties.TryGetValue(TickerOptionsKey, out var configure))
+                ((Action<TickerOptionsBuilder<TimeTickerEntity, CronTickerEntity>>)configure!)(opts);
 
             if (config.GetValue<bool>("AeroCms:TickerQ:Dashboard:Enabled"))
             {

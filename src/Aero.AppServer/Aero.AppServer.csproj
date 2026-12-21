@@ -30,6 +30,8 @@
     <PackageReference Include="TickerQ.Caching.StackExchangeRedis" />
     <PackageReference Include="TickerQ.Dashboard" />
     <PackageReference Include="TickerQ.EntityFrameworkCore" />
+    <!-- The nested Aero.EfCore reference still supplies a provider restricted to EF 10. -->
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
     <PackageReference Include="TickerQ.Instrumentation.OpenTelemetry" />
     <PackageReference Include="TickerQ.SDK" />
     <PackageReference Include="TickerQ.Utilities" />

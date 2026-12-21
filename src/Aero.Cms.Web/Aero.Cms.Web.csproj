@@ -3,6 +3,8 @@
 
 	<PropertyGroup>
 		<OutputType>exe</OutputType>
+        <!-- MVC Razor Pages are not RazorSlice components. Generate only explicitly opted-in slices. -->
+        <EnableDefaultRazorSlices>false</EnableDefaultRazorSlices>
 		<AeroCmsWebTargetFramework Condition="'$(AeroCmsWebTargetFramework)' == ''">net11.0</AeroCmsWebTargetFramework>
 		<TargetFramework>$(AeroCmsWebTargetFramework)</TargetFramework>
 		<InterceptorsNamespaces>$(InterceptorsNamespaces);Microsoft.AspNetCore.OpenApi.Generated</InterceptorsNamespaces>

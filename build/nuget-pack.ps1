@@ -38,7 +38,7 @@
 
 param(
     [string]$VersionPrefix = "",
-    [string]$VersionSuffix = "alpha",
+    [string]$VersionSuffix,
     [switch]$Stable,
     [string]$OutputDir = "",
     [string]$Configuration = "Release"
@@ -52,6 +52,9 @@ Write-Host "Repo:     $RepoRoot" -ForegroundColor Gray
 Write-Host "Output:   $OutputDir" -ForegroundColor Gray
 Write-Host "Config:   $Configuration" -ForegroundColor Gray
 
+if (-not $Stable -and !$PSBoundParameters.ContainsKey('VersionSuffix')) {
+    $VersionSuffix = ([xml](Get-Content "$RepoRoot/src/Directory.Build.props" -Raw)).SelectSingleNode('/Project/PropertyGroup/VersionSuffix').InnerText
+}
 $versionArgs = @()
 if ($VersionPrefix) {
     Write-Host "Prefix:   $VersionPrefix (override from tag)" -ForegroundColor Green
@@ -69,47 +72,14 @@ if ($Stable) {
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-$libProjects = @(
-    "$RepoRoot/src/Aero.Cms.Abstractions"
-    "$RepoRoot/src/Aero.Cms.Contracts"
-    "$RepoRoot/src/Aero.Cms.CookiePolicy"
-    "$RepoRoot/src/Aero.Cms.Core"
-    "$RepoRoot/src/Aero.Cms.Core.Abstractions"
-    "$RepoRoot/src/Aero.Cms.Core.Entities"
-    "$RepoRoot/src/Aero.Cms.Data"
-    "$RepoRoot/src/Aero.Cms.Db.Marten"
-    "$RepoRoot/src/Aero.Cms.Db.Polecat"
-    "$RepoRoot/src/Aero.Cms.Hosting.Abstractions"
-    "$RepoRoot/src/Aero.Cms.Hosting.Defaults"
-    "$RepoRoot/src/Aero.Cms.Html"
-    "$RepoRoot/src/Aero.Cms.Jobs"
-    "$RepoRoot/src/Aero.Cms.Marten.Identity"
-    "$RepoRoot/src/Aero.Cms.Modules.Abstraction"
-    "$RepoRoot/src/Aero.Cms.Client"
-    "$RepoRoot/src/Aero.Cms.ServiceDefaults"
-    "$RepoRoot/src/Aero.Cms.Services"
-    "$RepoRoot/src/Aero.Cms.Shared"
-    "$RepoRoot/src/Aero.Cms.Shared.Models"
-    "$RepoRoot/src/Aero.Cms.SourceGenerators"
-    "$RepoRoot/src/Aero.Cms.UI"
-    "$RepoRoot/src/Aero.Cms.Web.Bootstrap"
-    "$RepoRoot/src/Aero.Cms.Web.Core"
-
-    "$RepoRoot/src/Aero.AppServer"
-)
-
-# The default hosting catalog has ordinary package dependencies on its explicitly
-# selected modules. Pack every module package so the facade/default packages can
-# be restored from this output directory on a clean machine.
-$moduleProjects = Get-ChildItem "$RepoRoot/src" -Directory |
-    Where-Object {
-        $_.Name.StartsWith("Aero.Cms.Modules.", [StringComparison]::Ordinal) -or
-        $_.Name.StartsWith("Aero.Cms.Banners", [StringComparison]::Ordinal) -or
-        $_.Name.StartsWith("Aero.Cms.CookiePolicy", [StringComparison]::Ordinal)
-    } |
-    Select-Object -ExpandProperty FullName
-
-$packageProjects = @($libProjects + $moduleProjects | Sort-Object -Unique)
+# Freeze the pack inventory. Adding a module must never expand public publishing automatically.
+$packageProjects = Get-Content "$PSScriptRoot/release-packages.txt" | ForEach-Object {
+    switch ($_) {
+        'Aero.Cms.AspNetCore' { "$RepoRoot/src/Aero.Cms.Web.Bootstrap" }
+        'Aero.Cms.AppServer' { "$RepoRoot/src/Aero.AppServer" }
+        default { "$RepoRoot/src/$_" }
+    }
+}
 
 $failed = @()
 
@@ -117,8 +87,7 @@ foreach ($proj in $packageProjects) {
     $csproj = Get-ChildItem "$proj/*.csproj" -ErrorAction SilentlyContinue |
         Select-Object -First 1 -ExpandProperty FullName
     if (-not $csproj) {
-        Write-Host "WARN: Project not found, skipping: $proj" -ForegroundColor Yellow
-        continue
+        throw "Required project not found: $proj"
     }
 
     $projName = (Get-Item $csproj).BaseName

@@ -9,6 +9,8 @@ RUN apt-get update \
 FROM build-tools AS publish
 ARG TARGETARCH
 ARG BUILD_CONFIGURATION=Release
+ARG VERSION
+ARG VCS_REF
 ARG PUBLISH_READY_TO_RUN=true
 
 WORKDIR /src
@@ -29,7 +31,7 @@ RUN --mount=type=cache,target=/root/.nuget/packages,sharing=locked set -eu; \
         --arch "$TARGETARCH" \
         -p:Configuration="$BUILD_CONFIGURATION" \
         -p:PublishReadyToRun="$PUBLISH_READY_TO_RUN" -p:SelfContained=false; \
-    dotnet publish src/Aero.Cms.Web/Aero.Cms.Web.csproj \
+    dotnet publish ${VERSION:+-p:Version="$VERSION"} ${VCS_REF:+-p:SourceRevisionId="$VCS_REF"} src/Aero.Cms.Web/Aero.Cms.Web.csproj \
         --configuration "$BUILD_CONFIGURATION" --arch "$TARGETARCH" \
         --self-contained false --no-restore --output /app/publish \
         -p:PublishReadyToRun="$PUBLISH_READY_TO_RUN" -m:1
@@ -37,6 +39,11 @@ RUN --mount=type=cache,target=/root/.nuget/packages,sharing=locked set -eu; \
 RUN install -d -m 0700 /container-state/settings /container-state/keys /container-state/certs
 
 FROM ${AEROCMS_FIPS_RUNTIME_IMAGE} AS runtime
+ARG VERSION=unpublished
+ARG VCS_REF=unknown
+LABEL org.opencontainers.image.version="$VERSION" \
+      org.opencontainers.image.revision="$VCS_REF" \
+      org.opencontainers.image.source="https://github.com/microbian-systems/AeroCMS"
 WORKDIR /app
 COPY --from=publish /app/publish/ ./
 COPY --from=publish --chown=65532:65532 /container-state/ ./

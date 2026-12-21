@@ -1,73 +1,30 @@
 #!/usr/bin/env pwsh
-<#
-.SYNOPSIS
-    Pushes all .nupkg files from build/nupkgs/ to nuget.org.
-.DESCRIPTION
-    Pushes packages to the NuGet.org gallery. Requires a NuGet API key.
-    The key can be provided via the -ApiKey parameter, or via the
-    NUGET_API_KEY_AeroCMS or NUGET_API_KEY environment variable (for local publishing).
-.PARAMETER ApiKey
-    NuGet API key to use for publishing.
-    If not provided, falls back to GITHUB_API_KEY_AeroCMS, then NUGET_API_KEY.
-.PARAMETER PackageIdPrefix
-    Package ID prefix to publish. Defaults to Aero.Cms. so stale or unrelated
-    packages in build/nupkgs are not pushed with the CMS key.
-    Standalone Aero.Cms.Modules.* packages are excluded; only
-    Aero.Cms.Modules.Meta is published from that family.
-.EXAMPLE
-    # Local: uses $env:GITHUB_API_KEY_AeroCMS or $env:NUGET_API_KEY
-    ./build/nuget-publish.ps1
-
-    # CI (Trusted Publishing): pass OIDC temp key
-    ./build/nuget-publish.ps1 -ApiKey "${{ steps.login.outputs.NUGET_API_KEY }}"
-#>
-
-param(
-    [string]$ApiKey,
-    [string]$PackageIdPrefix = "Aero.Cms."
-)
-
+# Called by the tag workflow after NuGet/login. Fail immediately on a partial release.
+param([switch]$SkipSnupkg)
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -ne 'push' -or
+    $env:GITHUB_REF_TYPE -ne 'tag' -or !$env:GITHUB_REF_NAME) {
+    throw 'Public publishing requires the release tag workflow.'
+}
+$version = & "$PSScriptRoot/Check-Version.ps1" -Tag $env:GITHUB_REF_NAME
+& "$PSScriptRoot/Test-Packages.ps1" -Version $version
+$ApiKey = $env:NUGET_API_KEY
+if ([string]::IsNullOrWhiteSpace($ApiKey)) { throw 'Missing NuGet trusted publishing credential.' }
 $RepoRoot = Resolve-Path "$PSScriptRoot/.."
 
-# --- Resolve API key: explicit param takes priority, then env var ---
-if ($ApiKey) {
-    Write-Host "Using provided -ApiKey parameter." -ForegroundColor Gray
-} elseif (-not [string]::IsNullOrWhiteSpace($env:NUGET_API_KEY_AeroCMS)) {
-    $ApiKey = $env:NUGET_API_KEY_AeroCMS
-    Write-Host "Using NUGET_API_KEY_AeroCMS environment variable." -ForegroundColor Gray
-} elseif (-not [string]::IsNullOrWhiteSpace($env:NUGET_API_KEY)) {
-    $ApiKey = $env:NUGET_API_KEY
-    Write-Host "Using NUGET_API_KEY environment variable." -ForegroundColor Gray
-} else {
-    Write-Host "No API key provided. Set NUGET_API_KEY_AeroCMS or NUGET_API_KEY, or pass -ApiKey." -ForegroundColor Red
-    exit 1
-}
-
-$nupkgs = Get-ChildItem "$RepoRoot/build/nupkgs/*.nupkg" -ErrorAction SilentlyContinue |
-    Where-Object {
-        $_.BaseName -like "$PackageIdPrefix*" -and
-        ($_.BaseName -notlike "Aero.Cms.Modules.*" -or $_.BaseName -like "Aero.Cms.Modules.Meta.*")
-    }
-if (-not $nupkgs) {
-    Write-Host "No .nupkg files matching '$PackageIdPrefix*' found in build/nupkgs/. Run ./build/nuget-pack.ps1 first." -ForegroundColor Yellow
-    exit 1
-}
-
+$nupkgs = @(Get-Content "$PSScriptRoot/public-packages.txt" | ForEach-Object {
+    Get-Item -LiteralPath "$RepoRoot/build/nupkgs/$_.$version.nupkg"
+})
+if (!$nupkgs) { throw 'No CMS packages selected.' }
 # --- Push primary packages ---
-$failed = 0
-Write-Host "Pushing $($nupkgs.Count) packages matching '$PackageIdPrefix*' to nuget.org..." -ForegroundColor Cyan
+
+Write-Host "Pushing $($nupkgs.Count) packages to nuget.org..." -ForegroundColor Cyan
 foreach ($nupkg in $nupkgs) {
     Write-Host "  $($nupkg.Name)..." -ForegroundColor Gray
-    dotnet nuget push $nupkg.FullName --source https://api.nuget.org/v3/index.json --api-key "$ApiKey" --skip-duplicate
+    dotnet nuget push $nupkg.FullName --source https://api.nuget.org/v3/index.json --api-key "$ApiKey"
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "  FAILED: $($nupkg.Name)" -ForegroundColor Red
-        $failed++
+        throw 'Publication stopped. Check the NuGet results and prepare a new version.'
     }
 }
 
-if ($failed -eq 0) {
-    Write-Host "All packages published successfully." -ForegroundColor Green
-} else {
-    Write-Host "$failed package(s) failed." -ForegroundColor Red
-    exit 1
-}
+Write-Host 'All packages published successfully.'
