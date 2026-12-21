@@ -234,7 +234,10 @@ public sealed class ContentTypeServiceScopeTests
     [Test]
     public async Task Delete_rejects_external_reference_preserves_target_and_allows_self_reference()
     {
-        await using var harness = new SableTestHarness().WithSchema<ContentTypeDocument>(SchemaMode.Flexible);
+        await using var harness = new SableTestHarness()
+            .WithSchema<ContentTypeDocument>(SchemaMode.Flexible)
+            .WithSchema<ContentItem>(SchemaMode.Flexible)
+            .WithSchema<ContentTranslationGroupDocument>(SchemaMode.Flexible);
         await harness.InitializeAsync();
         var target = new ContentTypeDocument { Id = 70, SiteId = 1, Alias = "target", Name = "Target" };
         harness.Session.Store(target, new ContentTypeDocument

@@ -18,6 +18,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Aero.Cms.Abstractions\Aero.Cms.Abstractions.csproj" />
+    <!-- The server-side Orleans codecs use Sable types. Their reference is private in Abstractions. -->
+    <ProjectReference Include="..\..\AeroDB\src\AeroDB.Sable\AeroDB.Sable.csproj" PrivateAssets="all" />
   </ItemGroup>
 
 </Project>
