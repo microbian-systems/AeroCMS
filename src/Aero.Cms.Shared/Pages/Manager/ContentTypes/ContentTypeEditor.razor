@@ -1,6 +1,11 @@
 @page "/manager/content-type/editor/{alias?}"
+@using Aero.Cms.Abstractions.Content
+@using Aero.Cms.Abstractions.Content.Localization
 @using Aero.Cms.Abstractions.Http.Clients
+@using Aero.Cms.Shared.Pages.Manager.ContentTypes.SurrealView
+@using BlazorMonaco.Editor
 @using Radzen.Blazor
+@using Microsoft.AspNetCore.Components.Authorization
 
 <PageTitle>@(IsNew ? L["New Content Type"] : $"{L["Edit"]} {Name}")</PageTitle>
 
@@ -69,6 +74,11 @@
         font-size: .875rem;
     }
 
+    #content-type-scriban-editor {
+        height: 420px;
+        min-height: 420px;
+    }
+
     @@media (max-width: 1024px) {
         .ct-builder-shell {
             grid-template-columns: 1fr;
@@ -76,7 +86,7 @@
     }
 </style>
 
-<div class="pe-page-content space-y-6">
+<div class="pe-page-content content-type-editor space-y-6">
     <div class="flex items-center justify-between gap-4">
         <div>
             <p class="text-xs font-semibold uppercase tracking-wide ct-muted">@L["Content type builder"]</p>
@@ -89,12 +99,17 @@
         </div>
     </div>
 
-    <div class="pe-tabs" style="background: var(--pe-bg-secondary); border-bottom: 1px solid var(--pe-border); display: flex; padding: 8px 8px 0; gap: 4px;">
+    <div class="pe-tabs content-type-editor__tabs" style="background: var(--pe-bg-secondary); border-bottom: 1px solid var(--pe-border); display: flex; padding: 8px 8px 0; gap: 4px;">
         <button type="button" class="pe-tab-btn @(_activeTab == EditorTab.Basics ? "active" : "")" @onclick="() => _activeTab = EditorTab.Basics">@L["Basics"]</button>
         <button type="button" class="pe-tab-btn @(_activeTab == EditorTab.Fields ? "active" : "")" @onclick="() => _activeTab = EditorTab.Fields">@L["Fields"]</button>
         <button type="button" class="pe-tab-btn @(_activeTab == EditorTab.Display ? "active" : "")" @onclick="() => _activeTab = EditorTab.Display">@L["Display"]</button>
         @if (!IsNew)
         {
+            <AuthorizeView Policy="AeroAdmin">
+                <Authorized>
+                    <button type="button" class="pe-tab-btn @(_activeTab == EditorTab.SurrealView ? "active" : "")" @onclick="() => _activeTab = EditorTab.SurrealView">@L["Surreal View"]</button>
+                </Authorized>
+            </AuthorizeView>
             <button type="button" class="pe-tab-btn @(_activeTab == EditorTab.Entries ? "active" : "")" @onclick="SwitchToEntriesTab">@L["Entries"]</button>
         }
     </div>
@@ -121,6 +136,71 @@
                 </label>
             </div>
 
+            <div class="ct-panel space-y-4" style="background: var(--pe-bg-primary);">
+                <div>
+                    <h2 class="text-base font-semibold" style="color: var(--pe-text-primary);">@L["Entry organization"]</h2>
+                    <p class="ct-help mt-1">@L["Choose whether this type has one entry or many, and whether entries can form a tree."]</p>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <label class="pe-property-group">
+                        <span class="pe-property-label">@L["Cardinality"]</span>
+                        <select class="w-full rounded-md shadow-sm sm:text-sm"
+                                style="background: var(--pe-bg-secondary); color: var(--pe-text-primary); border: 1px solid var(--pe-border);"
+                                @bind="Cardinality">
+                            <option value="@ContentCardinality.Collection">@L["Collection — many entries"]</option>
+                            <option value="@ContentCardinality.Singleton"
+                                    disabled="@(Structure == ContentStructure.Hierarchical)">
+                                @L["Singleton — one entry per culture"]
+                            </option>
+                        </select>
+                        @if (Structure == ContentStructure.Hierarchical)
+                        {
+                            <span class="text-xs ct-muted">@L["Hierarchies use collection cardinality so they can contain parent and child entries."]</span>
+                        }
+                    </label>
+                    <label class="pe-property-group">
+                        <span class="pe-property-label">@L["Structure"]</span>
+                        <select class="w-full rounded-md shadow-sm sm:text-sm"
+                                style="background: var(--pe-bg-secondary); color: var(--pe-text-primary); border: 1px solid var(--pe-border);"
+                                @bind="Structure">
+                            <option value="@ContentStructure.Flat">@L["Flat list"]</option>
+                            <option value="@ContentStructure.Hierarchical">@L["Hierarchy — parent and child entries"]</option>
+                        </select>
+                    </label>
+                </div>
+                @if (Structure == ContentStructure.Hierarchical)
+                {
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6 border-t pt-4" style="border-color: var(--pe-border);">
+                        <label class="pe-property-group">
+                            <span class="pe-property-label">@L["Maximum depth"]</span>
+                            <input type="number"
+                                   min="1"
+                                   max="32"
+                                   class="w-full rounded-md shadow-sm sm:text-sm"
+                                   style="background: var(--pe-bg-secondary); color: var(--pe-text-primary); border: 1px solid var(--pe-border);"
+                                   @bind="MaximumHierarchyDepth" />
+                            <span class="text-xs ct-muted">@L["Counts parent links from a root entry."]</span>
+                        </label>
+                        <div class="space-y-3">
+                            <label class="flex items-center gap-2 text-sm" style="color: var(--pe-text-secondary);">
+                                <RadzenCheckBox TValue="bool" @bind-Value="AllowRootItems" />
+                                @L["Allow entries at the root"]
+                            </label>
+                            <label class="flex items-center gap-2 text-sm" style="color: var(--pe-text-secondary);">
+                                <RadzenCheckBox TValue="bool" @bind-Value="RequireSameTypeParent" />
+                                @L["Require parents to use this content type"]
+                            </label>
+                        </div>
+                        @if (!RequireSameTypeParent)
+                        {
+                            <AllowedParentContentTypePicker ContentTypes="_availableParentContentTypes"
+                                                            SelectedIds="AllowedParentContentTypeIds"
+                                                            SelectedIdsChanged="SetAllowedParentContentTypes" />
+                        }
+                    </div>
+                }
+            </div>
+
             <div class="ct-panel" style="background: var(--pe-bg-primary);">
                 <div class="flex items-start justify-between gap-6">
                     <div>
@@ -138,15 +218,54 @@
                 </div>
             </div>
 
+            <div class="ct-panel space-y-4" style="background: var(--pe-bg-primary);" aria-labelledby="localization-policy-heading">
+                <div>
+                    <h2 id="localization-policy-heading" class="text-base font-semibold" style="color: var(--pe-text-primary);">@L["Localization policy"]</h2>
+                    <p class="ct-help mt-1">@L["Control culture fallback and the review required before an AI-assisted translation can be published."]</p>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <label class="pe-property-group">
+                        <span class="pe-property-label">@L["Missing culture fallback"]</span>
+                        <select class="w-full rounded-md shadow-sm sm:text-sm" @bind="CultureFallbackPolicy"
+                                style="background: var(--pe-bg-secondary); color: var(--pe-text-primary); border: 1px solid var(--pe-border);">
+                            <option value="@ContentCultureFallbackPolicy.ExactOnly">@L["Exact culture only"]</option>
+                            <option value="@ContentCultureFallbackPolicy.ParentCultureThenDefaultCulture">@L["Parent culture, then site default"]</option>
+                        </select>
+                    </label>
+                    <label class="pe-property-group">
+                        <span class="pe-property-label">@L["AI translation review"]</span>
+                        <select class="w-full rounded-md shadow-sm sm:text-sm" @bind="AiTranslationReviewPolicy"
+                                style="background: var(--pe-bg-secondary); color: var(--pe-text-primary); border: 1px solid var(--pe-border);">
+                            <option value="@ContentAiTranslationReviewPolicy.RequireHumanReview">@L["Require human review"]</option>
+                            <option value="@ContentAiTranslationReviewPolicy.AllowUnreviewedPublication">@L["Allow without human review"]</option>
+                        </select>
+                    </label>
+                </div>
+                <p class="ct-help">@L["AI suggestions are always saved as drafts. This policy controls whether publication additionally requires a revision-bound approval."]</p>
+            </div>
+
             <div class="ct-panel" style="background: var(--pe-bg-primary);">
                 <div class="flex items-start justify-between gap-6">
                     <div>
                         <h2 class="text-base font-semibold" style="color: var(--pe-text-primary);">@L["Site search"]</h2>
-                        <p class="ct-help mt-1">@L["Leave this searchable for content visitors should be able to find. Hide private, helper, or reused-only content from site-wide search results."]</p>
+                        <p class="ct-help mt-1">@L["Turn this on only for content visitors should be able to find in site-wide search."]</p>
                     </div>
                     <label class="flex items-center gap-2 text-sm" style="color: var(--pe-text-secondary);">
-                        <RadzenCheckBox TValue="bool" @bind-Value="HideFromSearch" />
-                        @L["Hide entries from site search"]
+                        <RadzenCheckBox TValue="bool" @bind-Value="IncludeInSearch" />
+                        @L["Include in site search"]
+                    </label>
+                </div>
+            </div>
+
+            <div class="ct-panel" style="background: var(--pe-bg-primary);">
+                <div class="flex items-start justify-between gap-6">
+                    <div>
+                        <h2 class="text-base font-semibold" style="color: var(--pe-text-primary);">@L["Public AI answers"]</h2>
+                        <p class="ct-help mt-1">@L["Allow published, searchable entries to support answers from the public site assistant. Field classifications below still apply."]</p>
+                    </div>
+                    <label class="flex items-center gap-2 text-sm" style="color: var(--pe-text-secondary);">
+                        <RadzenCheckBox TValue="bool" @bind-Value="IncludeInPublicAi" Disabled="@(!IncludeInSearch)" />
+                        @L["Use in public AI answers"]
                     </label>
                 </div>
             </div>
@@ -157,10 +276,6 @@
                         <span class="pe-property-label">@L["Internal handle"]</span>
                         <RadzenTextBox Value="@AliasValue" ValueChanged="@OnAliasChanged" Placeholder="testimonial" Class="w-full" />
                         <span class="text-xs ct-muted">@L["Used in URLs and APIs. Editors usually do not need to change this."]</span>
-                    </label>
-                    <label class="pe-property-group">
-                        <span class="pe-property-label">@L["Render mode"]</span>
-                        <RadzenDropDown TValue="string" @bind-Value="RenderMode" Data="@RenderModes" TextProperty="Text" ValueProperty="Value" Class="w-full" />
                     </label>
                 </div>
             </RadzenFieldset>
@@ -193,8 +308,11 @@
                             {
                                 var index = i;
                                 var field = Fields[index];
-                                var option = GetFieldOption(field.FieldType);
-                                <div class="ct-field-card @(_selectedFieldIndex == index ? "selected" : "")" @onclick="@(() => SelectField(index))">
+                                var option = GetFieldOption(field);
+                                <div class="ct-field-card @(_selectedFieldIndex == index ? "selected" : "")"
+                                     @onclick="@(() => SelectField(index))"
+                                     @ondblclick="@(() => OpenFieldSettingsDialogAsync(index))"
+                                     title="@L["Double-click to edit field settings"]">
                                     <div class="min-w-0">
                                         <div class="flex items-center gap-2">
                                             <RadzenIcon Icon="@option.Icon" />
@@ -203,10 +321,18 @@
                                             {
                                                 <RadzenBadge BadgeStyle="BadgeStyle.Warning" Text="@L["Required"]" />
                                             }
+                                            <RadzenBadge BadgeStyle="@LocalizationBadgeStyle(field.LocalizationMode)"
+                                                         Text="@LocalizationModeLabel(field.LocalizationMode)" />
                                         </div>
                                         <p class="text-sm mt-1 ct-muted">@option.Label field · @field.Name</p>
                                     </div>
                                     <div class="flex items-center gap-1" @onclick:stopPropagation="true">
+                                        <RadzenButton Icon="edit"
+                                                      ButtonStyle="ButtonStyle.Light"
+                                                      Size="ButtonSize.Small"
+                                                      Click="@(() => OpenFieldSettingsDialogAsync(index))"
+                                                      title="@L["Edit field settings"]"
+                                                      aria-label="@L["Edit settings for {0}", FieldLabel(field)]" />
                                         <RadzenButton Icon="keyboard_arrow_up" ButtonStyle="ButtonStyle.Light" Size="ButtonSize.Small" Disabled="@(index == 0)" Click="@(() => MoveField(index, -1))" />
                                         <RadzenButton Icon="keyboard_arrow_down" ButtonStyle="ButtonStyle.Light" Size="ButtonSize.Small" Disabled="@(index == Fields.Count - 1)" Click="@(() => MoveField(index, 1))" />
                                         <RadzenButton Icon="content_copy" ButtonStyle="ButtonStyle.Light" Size="ButtonSize.Small" Click="@(() => DuplicateField(index))" />
@@ -225,7 +351,11 @@
                     <div class="ct-field-palette">
                         @foreach (var option in FieldOptions)
                         {
-                            <button type="button" class="ct-palette-button" @onclick="@(() => AddField(option.Value))">
+                            <button type="button"
+                                    class="ct-palette-button"
+                                    title="@option.Description"
+                                    aria-label="@($"{option.Label}. {option.Description}")"
+                                    @onclick="@(() => AddField(option.Value))">
                                 <RadzenIcon Icon="@option.Icon" />
                                 <span>@option.Label</span>
                             </button>
@@ -242,70 +372,17 @@
                     else
                     {
                         var selected = SelectedField;
-                        var selectedOption = GetFieldOption(selected.FieldType);
-                        <div class="space-y-4">
-                            <div>
-                                <h2 class="text-base font-semibold" style="color: var(--pe-text-primary);">@selectedOption.Label @L["settings"]</h2>
-                                <p class="ct-help mt-1">@L["These settings shape the entry form editors will use."]</p>
-                            </div>
-                            <label class="pe-property-group">
-                                <span class="pe-property-label">@L["Label shown to editors"]</span>
-                                <RadzenTextBox Value="@selected.Label" ValueChanged="@(v => UpdateSelectedLabel(v))" Class="w-full" />
-                            </label>
-                            <label class="pe-property-group">
-                                <span class="pe-property-label">@L["Help text"]</span>
-                                <RadzenTextArea Value="@selected.Placeholder" ValueChanged="@(v => selected.Placeholder = v)" Rows="2" Class="w-full" />
-                            </label>
-                            <label class="flex items-center gap-2 text-sm" style="color: var(--pe-text-secondary);">
-                                <RadzenCheckBox TValue="bool" @bind-Value="selected.Required" />
-                                @L["Editors must fill this out before publishing"]
-                            </label>
-
-                            @if (selected.FieldType is "text" or "richtext")
-                            {
-                                <div class="grid grid-cols-2 gap-3">
-                                    <label class="pe-property-group">
-                                        <span class="pe-property-label">@L["Minimum length"]</span>
-                                        <RadzenNumeric TValue="int?" Value="@GetIntSetting(selected, "minLength")" ValueChanged="@(v => SetSetting(selected, "minLength", v))" Class="w-full" />
-                                    </label>
-                                    <label class="pe-property-group">
-                                        <span class="pe-property-label">@L["Maximum length"]</span>
-                                        <RadzenNumeric TValue="int?" Value="@GetIntSetting(selected, "maxLength")" ValueChanged="@(v => SetSetting(selected, "maxLength", v))" Class="w-full" />
-                                    </label>
-                                </div>
-                            }
-                            else if (selected.FieldType == "number")
-                            {
-                                <div class="grid grid-cols-2 gap-3">
-                                    <label class="pe-property-group">
-                                        <span class="pe-property-label">@L["Minimum"]</span>
-                                        <RadzenNumeric TValue="decimal?" Value="@GetDecimalSetting(selected, "min")" ValueChanged="@(v => SetSetting(selected, "min", v))" Class="w-full" />
-                                    </label>
-                                    <label class="pe-property-group">
-                                        <span class="pe-property-label">@L["Maximum"]</span>
-                                        <RadzenNumeric TValue="decimal?" Value="@GetDecimalSetting(selected, "max")" ValueChanged="@(v => SetSetting(selected, "max", v))" Class="w-full" />
-                                    </label>
-                                </div>
-                            }
-                            else if (selected.FieldType == "reference")
-                            {
-                                <label class="pe-property-group">
-                                    <span class="pe-property-label">@L["Reference type"]</span>
-                                    <RadzenTextBox Value="@GetStringSetting(selected, "targetContentType")" ValueChanged="@(v => SetSetting(selected, "targetContentType", v))" Placeholder="team-member" Class="w-full" />
-                                </label>
-                            }
-
-                            <RadzenFieldset Text="@L["Advanced"]" AllowCollapse="true" Collapsed="true">
-                                <label class="pe-property-group">
-                                    <span class="pe-property-label">@L["Internal field handle"]</span>
-                                    <RadzenTextBox Value="@selected.Name" ValueChanged="@(v => UpdateSelectedName(v))" Class="w-full" />
-                                </label>
-                                <label class="pe-property-group">
-                                    <span class="pe-property-label">@L["Default value"]</span>
-                                    <RadzenTextBox Value="@selected.DefaultValue" ValueChanged="@(v => selected.DefaultValue = v)" Class="w-full" />
-                                </label>
-                            </RadzenFieldset>
-                        </div>
+                        var selectedOption = GetFieldOption(selected);
+                        <ContentFieldSettingsEditor
+                            @key="@selected"
+                            Field="@selected"
+                            OwnerFields="@Fields"
+                            ContentTypes="@_availableParentContentTypes"
+                            CurrentContentTypeAlias="@AliasValue"
+                            FieldTypeLabel="@selectedOption.Label"
+                            LocalizationModeLocked="@LocalizationModeLocked"
+                            LocalizationModeLockedReason="@LocalizationModeLockedReason"
+                            FieldChanged="@OnSelectedFieldChanged" />
                     }
                 </div>
             </aside>
@@ -338,13 +415,24 @@
                     <div class="flex justify-end">
                         <RadzenButton Text="@L["Generate starter template"]" Icon="auto_fix_high" ButtonStyle="ButtonStyle.Secondary" Size="ButtonSize.Small" Click="@AutoGenerateTemplate" />
                     </div>
-                    <RadzenTextArea @bind-Value="ScribanTemplate"
-                                    Rows="18"
-                                    Class="w-full"
-                                    Style="font-family: 'Cascadia Code', 'Fira Code', Consolas, monospace; font-size: 13px; line-height: 1.5;" />
+                    <StandaloneCodeEditor @ref="_scribanEditor"
+                                          Id="content-type-scriban-editor"
+                                          ConstructionOptions="ScribanEditorConstructionOptions"
+                                          OnDidChangeModelContent="OnScribanEditorContentChanged" />
                 </div>
             }
         </section>
+    }
+    else if (_activeTab == EditorTab.SurrealView)
+    {
+        <AuthorizeView Policy="AeroAdmin">
+            <Authorized>
+                <SurrealViewEditor ContentTypeAlias="@AliasValue" />
+            </Authorized>
+            <NotAuthorized>
+                <div class="ct-panel" role="alert">@L["Only trusted platform administrators can author Surreal Views."]</div>
+            </NotAuthorized>
+        </AuthorizeView>
     }
     else if (_activeTab == EditorTab.Entries)
     {
@@ -355,10 +443,13 @@
                     <p class="ct-help mt-1">@EntriesDescription</p>
                 </div>
                 <div class="flex items-center gap-3">
-                    <RadzenTextBox Placeholder="@L["Search entries..."]"
-                                   Value="@_entriesSearchText"
-                                   ValueChanged="@OnEntriesSearchChanged"
-                                   class="w-64" />
+                    @if (Structure != ContentStructure.Hierarchical)
+                    {
+                        <RadzenTextBox Placeholder="@L["Search entries..."]"
+                                       Value="@_entriesSearchText"
+                                       ValueChanged="@OnEntriesSearchChanged"
+                                       class="w-64" />
+                    }
                     <RadzenButton Icon="add"
                                   Text="@L["New Entry"]"
                                   ButtonStyle="ButtonStyle.Primary"
@@ -366,7 +457,13 @@
                 </div>
             </div>
 
-            <RadzenDataGrid @ref="_entriesGrid"
+            @if (Structure == ContentStructure.Hierarchical)
+            {
+                <ContentHierarchyManager Alias="@AliasValue" Title="@Name" />
+            }
+            else
+            {
+                <RadzenDataGrid @ref="_entriesGrid"
                             Data="@_entries"
                             TItem="ContentItemSummary"
                             Count="@_entriesCount"
@@ -401,9 +498,18 @@
                     </RadzenDataGridColumn>
                     <RadzenDataGridColumn TItem="ContentItemSummary" Property="Slug" Title="@L["URL"]" Width="220px">
                         <Template Context="item">
-                            @if (AllowPublicUrl)
+                            @if (CanOpenPublishedPage(item))
                             {
-                                <code class="text-xs" style="color: var(--pe-text-muted);">/content/@AliasValue/@item.Slug</code>
+                                <a href="@BuildPublicContentUrl(item.Slug)"
+                                   target="_blank"
+                                   rel="noopener noreferrer"
+                                   @onclick:stopPropagation="true">
+                                    <code class="text-xs" style="color: var(--pe-text-muted);">@BuildPublicContentPath(item.Slug)</code>
+                                </a>
+                            }
+                            else if (AllowPublicUrl)
+                            {
+                                <code class="text-xs" style="color: var(--pe-text-muted);">@BuildPublicContentPath(item.Slug)</code>
                             }
                             else
                             {
@@ -461,7 +567,8 @@
                         </Template>
                     </RadzenDataGridColumn>
                 </Columns>
-            </RadzenDataGrid>
+                </RadzenDataGrid>
+            }
         </section>
     }
 </div>

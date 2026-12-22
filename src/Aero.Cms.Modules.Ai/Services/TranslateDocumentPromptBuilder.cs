@@ -3,6 +3,13 @@ using Aero.Cms.Abstractions.Ai;
 
 namespace Aero.Cms.Modules.Ai.Services;
 
+/// <summary>
+/// Builds the user-role prompt used for a document-translation request.
+/// </summary>
+/// <remarks>
+/// Cultures and fields are JSON-serialized into the prompt to preserve their structure. Serialization
+/// does not sanitize values or prevent prompt-injection instructions embedded in source fields.
+/// </remarks>
 public sealed class TranslateDocumentPromptBuilder : ITranslateDocumentPromptBuilder
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
@@ -10,7 +17,8 @@ public sealed class TranslateDocumentPromptBuilder : ITranslateDocumentPromptBui
         WriteIndented = true
     };
 
-    public string Build(TranslateDocumentRequest request)
+    /// <inheritdoc />
+public string Build(TranslateDocumentRequest request)
     {
         var payload = JsonSerializer.Serialize(new
         {
@@ -21,8 +29,10 @@ public sealed class TranslateDocumentPromptBuilder : ITranslateDocumentPromptBui
                 field.Key,
                 Hint = field.Hint.ToString(),
                 IsMarkdown = field.Hint.IsMarkdown(),
+                IsHtml = field.Hint.IsHtml(),
                 field.SourceText
-            })
+            }),
+            Context = request.Context?.Select(item => new { item.Key, item.Value })
         }, JsonOptions);
 
         return $$"""
@@ -36,6 +46,7 @@ public sealed class TranslateDocumentPromptBuilder : ITranslateDocumentPromptBui
             - Do not include markdown fences, comments, or preamble.
             - Preserve all input field keys exactly.
             - Preserve markdown structure, code blocks, links, HTML tags, and front matter for markdown fields.
+            - Preserve the exact semantic HTML tag, attribute, and safe-link structure for HTML fields; translate text nodes only.
             - Do not translate URLs, source paths, IDs, code, CSS classes, or brand names.
             - Keep title and SEO fields concise while adapting wording for the target locale.
             - Keep empty source text empty.

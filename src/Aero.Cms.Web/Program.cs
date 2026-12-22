@@ -1,57 +1,58 @@
-using Aero.Cms.Modules.Setup.Bootstrap;
+using Aero.Cms.Modules.Commerce.Client;
+using Aero.Cms.Hosting.Defaults;
+using Aero.Cms.Modules.Identity;
 using Aero.Cms.Web.Bootstrap;
-using Aero.Cms.Web.Components;
-using Aero.Cms.Web.Generated;
-using Serilog;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
 
-var webProjectPath = Aero.Cms.Modules.Setup.Configuration.AppSettingsPathResolver.GetWebProjectPath();
-AeroCmsExtensions.ConfigureAeroCmsBootstrapLogging(webProjectPath);
+var builder = WebApplication.CreateBuilder(args);
 
-try
+// The standalone Aero CMS executable owns its authentication defaults. Embedded consumers keep
+// their existing defaults because the public hosting facade deliberately preserves host policy.
+builder.Services.AddAuthentication(authentication =>
 {
-    var earlyResult = await AeroStartupPipeline.RunEarlyPhasesAsync(args);
-
-    if (earlyResult is not { } result)
-    {
-        return;
-    }
-
-    if (result.State.IsConfiguredMode || result.State.IsRunningMode)
-    {
-        Log.Information("Starting main application...");
-        await RunMainAppAsync(args, result.WebProjectPath, result.State);
-    }
-    else if (!result.State.IsSetupMode)
-    {
-        Log.Error("Invalid bootstrap state after early phases: {State}. Expected Configured or Running.", result.State);
-        throw new InvalidOperationException($"Invalid bootstrap state: {result.State}");
-    }
-}
-catch (Exception ex)
+    authentication.DefaultScheme = ManagerRecoveryDefaults.ManagerScheme;
+    authentication.DefaultAuthenticateScheme = ManagerRecoveryDefaults.ManagerScheme;
+    authentication.DefaultChallengeScheme = ManagerRecoveryDefaults.ManagerScheme;
+    authentication.DefaultSignInScheme = IdentityConstants.ApplicationScheme;
+});
+builder.Services.AddAuthorization(authorization =>
 {
-    Log.Fatal(ex, "Application terminated unexpectedly");
-}
-finally
+    authorization.DefaultPolicy = new AuthorizationPolicyBuilder(ManagerRecoveryDefaults.ManagerScheme)
+        .RequireAuthenticatedUser()
+        .Build();
+});
+
+var configuredSettingsDirectory = builder.Configuration["AeroCms:Configuration:SettingsDirectory"];
+var setupSettingsDirectory = string.IsNullOrWhiteSpace(configuredSettingsDirectory)
+    ? builder.Environment.ContentRootPath
+    : Path.GetFullPath(configuredSettingsDirectory, builder.Environment.ContentRootPath);
+if (Path.GetRelativePath(builder.Environment.ContentRootPath, setupSettingsDirectory) != ".")
 {
-    Log.CloseAndFlush();
+    Directory.CreateDirectory(setupSettingsDirectory);
+    var persistedSettingsPath = Path.Combine(setupSettingsDirectory, $"appsettings.{builder.Environment.EnvironmentName}.json");
+    var sources = builder.Configuration.Sources;
+    builder.Configuration.AddJsonFile(persistedSettingsPath, optional: true, reloadOnChange: false);
+    var persistedSource = sources[^1];
+    sources.RemoveAt(sources.Count - 1);
+    var operatorOverrides = sources.ToList().FindLastIndex(source =>
+        source is EnvironmentVariablesConfigurationSource { Prefix: null or "" });
+    sources.Insert(operatorOverrides < 0 ? sources.Count : operatorOverrides, persistedSource);
 }
 
-static async Task RunMainAppAsync(string[] args, string webProjectPath, BootstrapState bootstrapState)
-{
-    var builder = WebApplication.CreateBuilder(new WebApplicationOptions
-    {
-        Args = args,
-        ContentRootPath = webProjectPath,
-        EnvironmentName = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") ?? Environments.Development
-    });
+await builder
+    .AddAeroCms(AeroCmsDefaultCatalog.Catalog)
+    .WithSetupSettingsDirectory(setupSettingsDirectory)
+    .RegisterHostAsync<Program>();
+builder.Services.AddAeroCommerceClient();
 
-    var (_, log) = await builder.AddAeroCmsAsync<Program>(options =>
-    {
-        options.ModuleDescriptors = GeneratedAeroModuleCatalog.Descriptors;
-        options.ConfigureWolverine = GeneratedWolverineHandlerCatalog.Register;
-        options.ConfigureGrains = GeneratedAeroGrainCatalog.Register;
-    });
+var app = builder.Build();
+app.Logger.LogInformation("Starting AeroCMS {Version} ({Revision})",
+    AppContext.GetData("Microbians.Version"), AppContext.GetData("Microbians.Revision"));
 
-    var app = builder.Build();
-    await app.RunAeroCmsAsync<App>(bootstrapState, log);
-}
+app.UseAeroCms();
+app.MapAeroCms();
+app.UseAeroCmsTerminalPipeline();
+
+await app.RunAsync();

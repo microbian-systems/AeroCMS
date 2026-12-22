@@ -22,6 +22,7 @@ pg_embed/
 openobserve_data/
 *.lscache
 .codex-tmp/
+appsettings.UnitTest*.json
 
 # User-specific files (MonoDevelop/Xamarin Studio)
 *.userprefs
@@ -434,3 +435,20 @@ openobserve_data/db/metadata.sqlite-wal
 openobserve_data/db/metadata.sqlite-shm
 
 .fake
+
+# Local Aero CMS embedded runtime data
+src/Aero.Cms.Web/App_Data/
+/tests/Aero.Cms.ExternalHosts/*/App_Data/
+/tests/Aero.Cms.ExternalHosts/*/.aero/
+
+# Repository-local, verified frontend tool binaries (restored by eng/theme-assets).
+.tools/
+
+# Playwright MCP browser session artifacts
+.playwright-mcp/
+
+# Local SurrealDB CLI query history
+/history.txt
+
+# Local agent verification notes are retained outside versioned source.
+/.testagent/

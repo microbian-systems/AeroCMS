@@ -10,29 +10,50 @@ using Microsoft.Extensions.Hosting;
 namespace Aero.Cms.Modules.Audit;
 
 /// <summary>
-/// Audit module - provides audit trail and activity feed functionality.
+/// Registers the audit-feed API and the scoped audit service implementation.
 /// </summary>
+/// <remarks>
+/// The module has no declared module dependencies. Service registration occurs during
+/// module configuration; endpoint registration occurs when the host runs the module.
+/// </remarks>
 [Module(nameof(AuditModule))]
 public sealed class AuditModule : AeroWebModule
 {
-    public override string Name => nameof(AuditModule);
+    /// <inheritdoc />
+public override string Name => nameof(AuditModule);
 
-    public override string Version => AeroConstants.Version;
+    /// <inheritdoc />
+public override string Version => AeroConstants.Version;
 
-    public override string Author => AeroConstants.Author;
+    /// <inheritdoc />
+public override string Author => AeroConstants.Author;
 
-    public override IReadOnlyList<string> Dependencies => [];
+    /// <inheritdoc />
+public override IReadOnlyList<string> Dependencies => [];
 
-    public override IReadOnlyList<string> Category => ["admin", "audit"];
+    /// <inheritdoc />
+public override IReadOnlyList<string> Category => ["admin", "audit"];
 
-    public override IReadOnlyList<string> Tags => ["admin", "audit", "cms"];
+    /// <inheritdoc />
+public override IReadOnlyList<string> Tags => ["admin", "audit", "cms"];
 
-    public override void ConfigureServices(IServiceCollection services, IConfiguration? config = null, IHostEnvironment? env = null)
+    /// <summary>
+    /// Registers <see cref="IAuditService"/> as a scoped <see cref="AuditService"/>.
+    /// </summary>
+    /// <param name="services">The application service collection to receive the scoped registration.</param>
+    /// <param name="config">Unused module configuration.</param>
+    /// <param name="env">Unused host environment.</param>
+public override void ConfigureServices(IServiceCollection services, IConfiguration? config = null, IHostEnvironment? env = null)
     {
         services.AddScoped<IAuditService, AuditService>();
     }
 
-    public override Task RunAsync(IEndpointRouteBuilder builder)
+    /// <summary>
+    /// Adds the audit-feed endpoint to the host route builder.
+    /// </summary>
+    /// <param name="builder">The route builder that receives the audit endpoint group.</param>
+    /// <returns>A task that is already complete after endpoint registration.</returns>
+public override Task RunAsync(IEndpointRouteBuilder builder)
     {
         builder.MapAuditApi();
 

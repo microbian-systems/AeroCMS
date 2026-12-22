@@ -1,8 +1,19 @@
-@page "/{typeAlias}/{entrySlug}"
+@page
 @model Aero.Cms.Modules.Content.Areas.Content.Pages.PublicContentModel
 @{
     Layout = "_CmsLayout";
     ViewBag.Title = Model.Title;
+}
+
+@section headPartial {
+    @if (!string.IsNullOrWhiteSpace(Model.CanonicalUrl))
+    {
+        <link rel="canonical" href="@Model.CanonicalUrl" />
+    }
+    @foreach (var link in Model.AlternateLinks)
+    {
+        <link rel="alternate" hreflang="@link.Hreflang" href="@link.Href" />
+    }
 }
 
 @Html.Raw(Model.RenderedHtml)

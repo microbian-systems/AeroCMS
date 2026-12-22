@@ -1,55 +1,228 @@
 
 using Aero.Cms.Modules.Pages.Validators;
+using Aero.Cms.Modules.Pages.Rendering;
 using Aero.Core.Extensions;
 using Wolverine;
 using Aero.Cms.Abstractions.Enums;
-using Aero.Cms.Abstractions.Blocks;
-using Aero.Cms.Abstractions.Blocks.Layout;
 using Aero.Cms.Abstractions.Events;
+using Aero.Cms.Abstractions.Interfaces;
+using Aero.Cms.Abstractions.Content.Composition;
+using Aero.Cms.Abstractions.Pages.Composition;
+using Aero.Cms.Abstractions.Pages.Rendering;
 using Aero.Cms.Abstractions.Requests;
+using PageRouteChangeImpact = Aero.Cms.Abstractions.Http.Clients.PageRouteChangeImpact;
 using Aero.Cms.Core.Entities;
+using Aero.Cms.Html;
 using Aero.Cms.Shared.Localization;
+using Aero.Cms.Services;
 using Aero.Core.Http;
+using System.Collections.Immutable;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using ZiggyCreatures.Caching.Fusion;
 using static Aero.Core.Railway.Prelude;
 
 
 namespace Aero.Cms.Modules.Pages;
 
+/// <summary>
+/// Provides site-oriented page queries, draft mutations, culture forks, and deletion.
+/// </summary>
 public interface IPageContentService
 {
-    Task<Result<PageDocument?, AeroError>> LoadAsync(long id, CancellationToken cancellationToken = default);
-    Task<Result<PageDocument?, AeroError>> FindBySlugAsync(string slug, CancellationToken cancellationToken = default);
-    Task<Result<PageDocument?, AeroError>> FindBySlugAsync(string slug, string? culture, CancellationToken cancellationToken = default);
-    Task<Result<PageDocument?, AeroError>> LoadHomepageAsync(CancellationToken cancellationToken = default);
-    Task<Result<PageDocument?, AeroError>> LoadBlogListingAsync(CancellationToken cancellationToken = default);
-    Task<Result<(IReadOnlyList<PageDocument> Items, long TotalCount), AeroError>> GetAllPagesAsync(int skip = 0, int take = 10, string? search = null, CancellationToken cancellationToken = default);
-    Task<Result<IReadOnlyList<PageDocument>, AeroError>> ListCultureVariantsAsync(long TranslationGroupId, CancellationToken cancellationToken = default);
-    Task<Result<PageDocument, AeroError>> ForkPageForCultureAsync(long sourcePageId, string targetCulture, string targetSlug, CancellationToken cancellationToken = default);
-    Task<Result<PageDocument, AeroError>> SaveAsync(PageDocument page, CancellationToken cancellationToken = default);
-    Task<Result<PageDocument, AeroError>> CreateAsync(CreatePageRequest request, CancellationToken cancellationToken = default);
-    Task<Result<PageDocument, AeroError>> UpdateAsync(long id, UpdatePageRequest request, CancellationToken cancellationToken = default);
-    Task<Result<bool, AeroError>> DeleteAsync(long id, CancellationToken cancellationToken = default);
-    Task<Result<bool, AeroError>> DeleteAsync(long id, bool deleteDescendants, CancellationToken cancellationToken = default);
-    Task<Result<int, AeroError>> DeleteMultipleAsync(IReadOnlyList<long> ids, bool deleteDescendants, CancellationToken cancellationToken = default);
-    Task<Result<int, AeroError>> DeleteTranslationGroupAsync(long translationGroupId, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Loads a page by identifier, using the optional site-keyed cache.
+    /// </summary>
+    /// <param name="id">The page identifier.</param>
+    /// <param name="cancellationToken">The token used for cache and store access.</param>
+    /// <returns>The page, or a not-found/database error.</returns>
+Task<Result<PageDocument?, AeroError>> LoadAsync(long id, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Loads the exact editable source snapshot after verifying page, site, and
+    /// renderer ownership.
+    /// </summary>
+    Task<Result<PageSourceVersionSnapshot, AeroError>> LoadDraftSourceAsync(
+        long id,
+        CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Finds a published page by path using the current UI culture and site-default fallback.
+    /// </summary>
+    /// <param name="slug">The slug or hierarchical path, optionally culture-prefixed.</param>
+    /// <param name="cancellationToken">The token used for cache and store access.</param>
+    /// <returns>The published page, or a not-found/database error.</returns>
+Task<Result<PageDocument?, AeroError>> FindBySlugAsync(string slug, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Finds a published page by path in a requested culture, falling back to the site's default culture.
+    /// </summary>
+    /// <param name="slug">The slug or hierarchical path, optionally culture-prefixed.</param>
+    /// <param name="culture">The requested culture; null uses the current UI culture.</param>
+    /// <param name="cancellationToken">The token used for cache and store access.</param>
+    /// <returns>The published page, or a not-found/database error.</returns>
+Task<Result<PageDocument?, AeroError>> FindBySlugAsync(string slug, string? culture, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Loads the published page whose normalized path is the root path.
+    /// </summary>
+    /// <param name="cancellationToken">The token used for cache and store access.</param>
+    /// <returns>The homepage, or a not-found/database error.</returns>
+Task<Result<PageDocument?, AeroError>> LoadHomepageAsync(CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Loads the published page whose normalized path is <c>/blog</c>.
+    /// </summary>
+    /// <param name="cancellationToken">The token used for cache and store access.</param>
+    /// <returns>The blog listing page, or a not-found/database error.</returns>
+Task<Result<PageDocument?, AeroError>> LoadBlogListingAsync(CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Lists current-site pages ordered by title with optional title/slug filtering.
+    /// </summary>
+    /// <param name="skip">The number of matching records to skip.</param>
+    /// <param name="take">The maximum number of records to return.</param>
+    /// <param name="search">Optional case-insensitive title or slug substring.</param>
+    /// <param name="cancellationToken">The token used for cache and store access.</param>
+    /// <returns>The requested page and total matching count, or a database error.</returns>
+Task<Result<(IReadOnlyList<PageDocument> Items, long TotalCount), AeroError>> GetAllPagesAsync(int skip = 0, int take = 10, string? search = null, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Lists non-deleted current-site variants in a translation group.
+    /// </summary>
+    /// <param name="TranslationGroupId">The translation-group identifier.</param>
+    /// <param name="cancellationToken">The token used for the store query.</param>
+    /// <returns>Variants ordered by culture, or a database error.</returns>
+Task<Result<IReadOnlyList<PageDocument>, AeroError>> ListCultureVariantsAsync(long TranslationGroupId, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Creates a draft culture variant by cloning an existing page's draft.
+    /// </summary>
+    /// <param name="sourcePageId">The source page identifier.</param>
+    /// <param name="targetCulture">A culture supported by the current site.</param>
+    /// <param name="targetSlug">The new variant's slug.</param>
+    /// <param name="cancellationToken">The token used for store and validation operations.</param>
+    /// <returns>The saved draft variant, or a not-found, validation, conflict, or database error.</returns>
+    /// <remarks>
+    /// A matching parent-culture variant is used when available. Hierarchy path/order
+    /// failures are ignored, leaving the fork's root defaults.
+    /// </remarks>
+Task<Result<PageDocument, AeroError>> ForkPageForCultureAsync(long sourcePageId, string targetCulture, string targetSlug, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Validates and saves draft content without publishing it.
+    /// </summary>
+    /// <param name="page">The page state and draft content to save.</param>
+    /// <param name="cancellationToken">The token used through the document commit.</param>
+    /// <returns>The persisted page, or a validation, not-found, or database error.</returns>
+Task<Result<PageDocument, AeroError>> SaveAsync(PageDocument page, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Validates and saves draft content for an explicitly authorized site.
+    /// </summary>
+    /// <param name="page">The page state and draft content to save.</param>
+    /// <param name="authorizedSiteId">The positive site identifier already authorized by the caller.</param>
+    /// <param name="cancellationToken">The token used through the document commit.</param>
+    /// <returns>The persisted page, or a validation, not-found, or database error.</returns>
+Task<Result<PageDocument, AeroError>> SaveAsync(
+        PageDocument page,
+        long authorizedSiteId,
+        CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Creates a validated draft page and reserves its full route.
+    /// </summary>
+    /// <param name="request">The page creation request.</param>
+    /// <param name="cancellationToken">The token used through the document commit.</param>
+    /// <returns>The created draft page, or a validation/conflict/database error.</returns>
+    /// <remarks>
+    /// When a positive parent is supplied, hierarchy path/order results are applied
+    /// only on success; hierarchy failures do not themselves stop creation.
+    /// </remarks>
+Task<Result<PageDocument, AeroError>> CreateAsync(CreatePageRequest request, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Updates page metadata and optional draft content, including descendant routes when needed.
+    /// </summary>
+    /// <param name="id">The page identifier.</param>
+    /// <param name="request">The replacement metadata and optional draft payload.</param>
+    /// <param name="cancellationToken">The token used through the document commit.</param>
+    /// <returns>The updated page, or a not-found, validation, conflict, configuration, or database error.</returns>
+Task<Result<PageDocument, AeroError>> UpdateAsync(long id, UpdatePageRequest request, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Deletes one page and its slug reservation.
+    /// </summary>
+    /// <param name="id">The page identifier.</param>
+    /// <param name="cancellationToken">The token used through the document commit.</param>
+    /// <returns>A successful result after deletion, or a not-found/database error.</returns>
+Task<Result<bool, AeroError>> DeleteAsync(long id, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Unpublishes one page or deletes it together with descendants.
+    /// </summary>
+    /// <param name="id">The page identifier.</param>
+    /// <param name="deleteDescendants">
+    /// False to unpublish only the selected page; true to delete it, its descendants,
+    /// and their slug reservations.
+    /// </param>
+    /// <param name="cancellationToken">The token used through the document commit.</param>
+    /// <returns>A successful result after persistence, or a not-found/database error.</returns>
+Task<Result<bool, AeroError>> DeleteAsync(long id, bool deleteDescendants, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Bulk-deletes selected pages and, optionally, their descendants.
+    /// </summary>
+    /// <param name="ids">The selected page identifiers.</param>
+    /// <param name="deleteDescendants">Whether to expand selections by materialized-path prefix.</param>
+    /// <param name="cancellationToken">The token used through the document commit.</param>
+    /// <returns>The number of distinct identifiers submitted for deletion, or a database error.</returns>
+Task<Result<int, AeroError>> DeleteMultipleAsync(IReadOnlyList<long> ids, bool deleteDescendants, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Deletes every non-deleted current-site variant in a translation group.
+    /// </summary>
+    /// <param name="translationGroupId">The translation-group identifier.</param>
+    /// <param name="cancellationToken">The token used through the document commit.</param>
+    /// <returns>The number of variants submitted for deletion, or a database error.</returns>
+Task<Result<int, AeroError>> DeleteTranslationGroupAsync(long translationGroupId, CancellationToken cancellationToken = default);
 }
 
-public sealed class MartenPageContentService(
+/// <summary>
+/// Implements current-site page operations over a scoped Sable session.
+/// </summary>
+/// <param name="session">The scoped document session.</param>
+/// <param name="bus">Publishes page notifications after successful commits.</param>
+/// <param name="siteContext">The current site scope.</param>
+/// <param name="logger">The page-content logger.</param>
+/// <param name="contentValidator">Validates the draft HTML tree.</param>
+/// <param name="styleCompiler">Validates draft style tokens by compiling them.</param>
+/// <param name="styleProfileResolver">Resolves the site's style policy.</param>
+/// <param name="actor">The audit actor, defaulting to <c>system</c>.</param>
+/// <param name="cache">The optional read cache.</param>
+/// <param name="pageTreeService">The optional hierarchy service required for route changes.</param>
+/// <param name="aliasWriter">The optional alias writer required for previously published route changes.</param>
+/// <remarks>
+/// Write commits precede Wolverine publication and alias committed callbacks; those
+/// side effects are not transactional with persistence here. This service does not
+/// evict its optional read cache after writes. Identifier-based
+/// <see cref="LoadAsync(long, CancellationToken)"/>
+/// relies on the caller/session boundary and does not independently verify that the
+/// loaded document belongs to the current site. Public methods catch
+/// <see cref="Exception"/>, including cancellation exceptions raised inside their
+/// bodies, and normally translate them to database-error results.
+/// </remarks>
+public sealed class AeroPageContentService(
     IDocumentSession session,
-    IBlockService blockService,
     IMessageBus bus,
     ISiteContext siteContext,
-    ILogger<MartenPageContentService> logger,
+    ILogger<AeroPageContentService> logger,
+    IHtmlContentValidator contentValidator,
+    IStyleCompiler styleCompiler,
+    ISiteStyleProfileResolver styleProfileResolver,
     string? actor = null,
     IFusionCache? cache = null,
-    IPageTreeService? pageTreeService = null) : IPageContentService
+    IPageTreeService? pageTreeService = null,
+    IPageRouteAliasWriter? aliasWriter = null,
+    IContentCompositionReferenceValidator? contentReferenceValidator = null,
+    IPageRegisteredFragmentRegistry? registeredFragmentRegistry = null,
+    IPageRendererRegistry? pageRendererRegistry = null,
+    IPageSourceVersionStore? pageSourceVersionStore = null,
+    IPageContentQueryResolver? pageContentQueryResolver = null,
+    IPageRouteTemplateValidator? routeTemplateValidator = null) : IPageContentService
 {
     private const string PageCacheTag = "pages-list";
+    private const int MaximumDraftSourceLengthBytes = 50_000;
     private readonly ISiteContext _siteContext = siteContext;
 
-    public async Task<Result<PageDocument?, AeroError>> LoadAsync(long id, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<PageDocument?, AeroError>> LoadAsync(long id, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -57,11 +230,14 @@ public sealed class MartenPageContentService(
             var cached = await TryGetCacheAsync<PageDocument>(cacheKey, cancellationToken);
             if (cached is not null)
             {
-                return Prelude.Ok<PageDocument?, AeroError>(cached);
+                return cached.SiteId == _siteContext.SiteId
+                    ? Prelude.Ok<PageDocument?, AeroError>(cached)
+                    : Prelude.Fail<PageDocument?, AeroError>(
+                        AeroError.NotFoundError($"Page with id '{id}' not found or access denied"));
             }
 
             var document = await session.LoadAsync<PageDocument>(id, cancellationToken);
-            if (document is null)
+            if (document is null || document.SiteId != _siteContext.SiteId)
             {
                 return Prelude.Fail<PageDocument?, AeroError>(AeroError.NotFoundError($"Page with id '{id}' not found or access denied"));
             }
@@ -76,13 +252,16 @@ public sealed class MartenPageContentService(
         }
     }
 
-    public Task<Result<PageDocument?, AeroError>> LoadHomepageAsync(CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public Task<Result<PageDocument?, AeroError>> LoadHomepageAsync(CancellationToken cancellationToken = default)
         => FindBySlugAsync("/", cancellationToken);
 
-    public Task<Result<PageDocument?, AeroError>> LoadBlogListingAsync(CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public Task<Result<PageDocument?, AeroError>> LoadBlogListingAsync(CancellationToken cancellationToken = default)
         => FindBySlugAsync("blog", cancellationToken);
 
-    public async Task<Result<(IReadOnlyList<PageDocument> Items, long TotalCount), AeroError>> GetAllPagesAsync(int skip = 0, int take = 10, string? search = null, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<(IReadOnlyList<PageDocument> Items, long TotalCount), AeroError>> GetAllPagesAsync(int skip = 0, int take = 10, string? search = null, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -101,13 +280,13 @@ public sealed class MartenPageContentService(
                 var s = search.ToLower();
                 filteredQuery = query.Where(x => x.Title.ToLower().Contains(s) || x.Slug.ToLower().Contains(s));
             }
-            var stats = new global::Marten.Linq.QueryStatistics();
-            var pages = await ((global::Marten.Linq.IMartenQueryable<PageDocument>)filteredQuery)
+            var stats = new global::AeroDB.Sable.QueryStatistics();
+            var pages = await ((global::AeroDB.Sable.ISableQueryable<PageDocument>)filteredQuery)
                 .OrderBy(x => x.Title)
                 .Stats(out stats)
                 .Skip(skip)
                 .Take(take)
-                .ToListAsync(token: cancellationToken);
+                .ToListAsync(cancellationToken);
 
             await SetCacheAsync(cacheKey, new PageListCacheEntry(pages.ToList(), stats.TotalResults), cancellationToken);
             return Prelude.Ok<(IReadOnlyList<PageDocument> Items, long TotalCount), AeroError>((pages, stats.TotalResults));
@@ -119,16 +298,24 @@ public sealed class MartenPageContentService(
         }
     }
 
-    public Task<Result<PageDocument?, AeroError>> FindBySlugAsync(string slug, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public Task<Result<PageDocument?, AeroError>> FindBySlugAsync(string slug, CancellationToken cancellationToken = default)
         => FindBySlugAsync(slug, culture: null, cancellationToken);
 
-    public async Task<Result<PageDocument?, AeroError>> FindBySlugAsync(string slug, string? culture, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<PageDocument?, AeroError>> FindBySlugAsync(string slug, string? culture, CancellationToken cancellationToken = default)
     {
         try
         {
             var currentCulture = GetCurrentCulture(culture);
-            var routeSlug = AeroCultureRoute.StripLeadingCulture(slug);
-            var cacheKey = BuildCacheKey($"slug:{currentCulture}:{NormalizeCachePart(routeSlug)}");
+            // Route middleware/page models resolve supported culture prefixes before
+            // calling the data service. Do not infer a culture from arbitrary page
+            // slugs here: values such as "my-page" are syntactically valid culture
+            // tags to CultureInfo and would otherwise collapse to the homepage.
+            var routeSlug = slug.Trim().Trim('/');
+            // Version the slug cache because culture-like slugs (for example "my-page")
+            // were previously normalized to the homepage and may still exist in L2.
+            var cacheKey = BuildCacheKey($"slug:v2:{currentCulture}:{NormalizeCachePart(routeSlug)}");
             var cached = await TryGetCacheAsync<PageDocument>(cacheKey, cancellationToken);
             if (cached is not null)
             {
@@ -137,25 +324,6 @@ public sealed class MartenPageContentService(
 
             var normalized = ContentSlugDocument.Normalize(routeSlug);
 
-            var reservation = await FindSlugReservationAsync(normalized, currentCulture, cancellationToken)
-                ?? await FindDefaultCultureSlugReservationAsync(normalized, currentCulture, cancellationToken);
-
-            if (reservation is not null && reservation.OwnerType == ContentSlugOwnerType.Page)
-            {
-                var document = await session.LoadAsync<PageDocument>(reservation.OwnerId, cancellationToken);
-                if (document is not null)
-                {
-                    // Filter by published state — unpublished pages must not be publicly accessible
-                    if (document.PublicationState != ContentPublicationState.Published)
-                        return Prelude.Fail<PageDocument?, AeroError>(AeroError.NotFoundError($"Page with slug '{slug}' not found"));
-
-                    await SetCacheAsync(cacheKey, document, cancellationToken);
-                    return Prelude.Ok<PageDocument?, AeroError>(document);
-                }
-            }
-
-            // Fallback: direct Path lookup (handles pages created without slug reservation)
-            // PageDocument.Path stores the leading "/" (e.g., "/main-page/child-page")
             var pathToMatch = "/" + normalized;
             var directPage = await FindDirectPageAsync(pathToMatch, currentCulture, cancellationToken)
                 ?? await FindDefaultCultureDirectPageAsync(pathToMatch, currentCulture, cancellationToken);
@@ -174,7 +342,51 @@ public sealed class MartenPageContentService(
         }
     }
 
-    public async Task<Result<IReadOnlyList<PageDocument>, AeroError>> ListCultureVariantsAsync(
+    /// <inheritdoc />
+    public async Task<Result<PageSourceVersionSnapshot, AeroError>> LoadDraftSourceAsync(
+        long id,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var page = await session.LoadAsync<PageDocument>(id, cancellationToken);
+            if (page is null || page.SiteId != _siteContext.SiteId)
+            {
+                return AeroError.NotFoundError(
+                    $"Page with id '{id}' not found or access denied");
+            }
+
+            if (pageSourceVersionStore is null)
+            {
+                return AeroError.ConfigurationError(
+                    "The page source version store is not configured.");
+            }
+
+            var sourceResult = await pageSourceVersionStore.LoadAsync(
+                page.DraftSourceVersionId,
+                page.SiteId,
+                page.Id,
+                PageRendererIds.NormalizeOrDefault(page.RendererId),
+                cancellationToken);
+            return sourceResult switch
+            {
+                Result<PageSourceVersionSnapshot?>.Ok { Value: not null } source =>
+                    source.Value,
+                Result<PageSourceVersionSnapshot?>.Failure failure =>
+                    failure.Error,
+                _ => AeroError.NotFoundError(
+                    "Page source version not found or access denied.")
+            };
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Failed to load draft source for page {PageId}", id);
+            return AeroError.DatabaseError(exception.Message);
+        }
+    }
+
+    /// <inheritdoc />
+public async Task<Result<IReadOnlyList<PageDocument>, AeroError>> ListCultureVariantsAsync(
         long TranslationGroupId,
         CancellationToken cancellationToken = default)
     {
@@ -196,7 +408,8 @@ public sealed class MartenPageContentService(
         }
     }
 
-    public async Task<Result<PageDocument, AeroError>> ForkPageForCultureAsync(
+    /// <inheritdoc />
+public async Task<Result<PageDocument, AeroError>> ForkPageForCultureAsync(
         long sourcePageId,
         string targetCulture,
         string targetSlug,
@@ -226,7 +439,7 @@ public sealed class MartenPageContentService(
                     x.TranslationGroupId == TranslationGroupId &&
                     x.Culture == normalizedCulture &&
                     x.Deleted == false,
-                    token: cancellationToken);
+                    cancellationToken);
 
             if (existingVariant is not null)
             {
@@ -268,6 +481,53 @@ public sealed class MartenPageContentService(
                 }
             }
 
+            var sourceRendererId = PageRendererIds.NormalizeOrDefault(source.RendererId);
+            var sourceRendererResult = pageRendererRegistry?.Resolve(sourceRendererId);
+            if (sourceRendererResult is Result<IPageRenderer>.Ok
+                {
+                    Value.Descriptor.RequiresSource: true
+                })
+            {
+                if (pageSourceVersionStore is null)
+                {
+                    return AeroError.ConfigurationError(
+                        "The page source version store is not configured.");
+                }
+
+                var sourceResult = await pageSourceVersionStore.LoadAsync(
+                    source.DraftSourceVersionId,
+                    source.SiteId,
+                    source.Id,
+                    sourceRendererId,
+                    cancellationToken);
+                if (sourceResult is Result<PageSourceVersionSnapshot?>.Failure sourceFailure)
+                {
+                    return sourceFailure.Error;
+                }
+
+                if (((Result<PageSourceVersionSnapshot?>.Ok)sourceResult).Value is not { } sourceSnapshot)
+                {
+                    return AeroError.NotFoundError(
+                        "Page source version not found or access denied.");
+                }
+
+                var stagedSource = pageSourceVersionStore.Stage(
+                    new PageSourceVersionWriteRequest(
+                        fork.SiteId,
+                        fork.Id,
+                        sourceRendererId,
+                        sourceSnapshot.Source,
+                        DateTimeOffset.UtcNow,
+                        actor ?? "system"));
+                if (stagedSource is Result<PageSourceVersionSnapshot>.Failure stageFailure)
+                {
+                    return stageFailure.Error;
+                }
+
+                fork.DraftSourceVersionId =
+                    ((Result<PageSourceVersionSnapshot>.Ok)stagedSource).Value.Id;
+            }
+
             return await SaveAsync(fork, cancellationToken);
         }
         catch (Exception ex)
@@ -277,10 +537,18 @@ public sealed class MartenPageContentService(
         }
     }
 
-    public async Task<Result<PageDocument, AeroError>> CreateAsync(CreatePageRequest request, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<PageDocument, AeroError>> CreateAsync(CreatePageRequest request, CancellationToken cancellationToken = default)
     {
         try
         {
+            var rendererResult = ValidateRendererId(request.RendererId);
+            if (rendererResult is Result<string, AeroError>.Failure rendererFailure)
+            {
+                return Prelude.Fail<PageDocument, AeroError>(rendererFailure.Error);
+            }
+
+            var rendererId = ((Result<string, AeroError>.Ok)rendererResult).Value;
             var slug = string.IsNullOrEmpty(request.Slug)
                 ? request.Title.GenerateSlug()
                 : request.Slug;
@@ -296,24 +564,36 @@ public sealed class MartenPageContentService(
                 Summary = request.Summary,
                 SeoTitle = request.SeoTitle,
                 SeoDescription = request.SeoDescription,
-                PublicationState = request.PublicationState,
+                IncludeInSearch = request.IncludeInSearch,
+                IncludeInPublicAi = request.IncludeInPublicAi,
+                PublicationState = ContentPublicationState.Draft,
+                RendererId = rendererId,
                 ShowInNavMenu = request.ShowInNavMenu,
                 ShowHeaderNavigation = request.ShowHeaderNavigation,
                 HideFooter = request.HideFooter,
                 ShowChatAgent = request.ShowChatAgent
             };
-            page.TranslationGroupId = page.Id;
+            page.DraftRouteTemplate = NormalizeRouteTemplate(request.RouteTemplate);
 
-            if (request.EditorBlocks is not null)
+            var draftContentResult = DeserializeDraftContent(request.DraftContentJson);
+            if (draftContentResult is Result<HtmlPageContent, AeroError>.Failure draftFailure)
             {
-                page.Blocks = request.EditorBlocks.ToList();
-                (page.LayoutRegions, page.BlockIdMap) = await ProcessEditorBlocks(request.EditorBlocks, [], cancellationToken);
+                return Prelude.Fail<PageDocument, AeroError>(draftFailure.Error);
             }
-            else
+
+            var draftCompositionResult = DeserializeDraftComposition(request.DraftCompositionJson);
+            if (draftCompositionResult is Result<PageCompositionDocument, AeroError>.Failure compositionFailure)
             {
-                page.Blocks = new List<EditorBlock>();
-                page.LayoutRegions = request.LayoutRegions?.ToList() ?? [];
+                return Prelude.Fail<PageDocument, AeroError>(compositionFailure.Error);
             }
+
+            var draftContent = ((Result<HtmlPageContent, AeroError>.Ok)draftContentResult).Value;
+            var draftComposition =
+                ((Result<PageCompositionDocument, AeroError>.Ok)draftCompositionResult).Value;
+            page.DraftContent = draftContent;
+            page.DraftComposition = draftComposition;
+
+            page.TranslationGroupId = page.Id;
 
             // Compute hierarchy fields (Path, Depth, Order) BEFORE validation
             // so Path is available for both the validator and slug reservation.
@@ -322,20 +602,38 @@ public sealed class MartenPageContentService(
             var depth = 0;
             var order = 0;
 
-            if (parentId is not null and > 0 && pageTreeService is not null)
+            if (parentId is not null and > 0)
             {
-                var pathResult = await pageTreeService.ComputePathAsync(siteId, parentId, page.Slug, ct: cancellationToken);
-                if (pathResult is Result<(string Path, int Depth), AeroError>.Ok pathOk)
+                var parent = await session.LoadAsync<PageDocument>(parentId.Value, cancellationToken);
+                if (parent is null || parent.SiteId != siteId || parent.Deleted)
                 {
-                    path = pathOk.Value.Path;
-                    depth = pathOk.Value.Depth;
+                    return Prelude.Fail<PageDocument, AeroError>(
+                        AeroError.NotFoundError($"Parent page with id '{parentId}' not found or access denied"));
                 }
 
-                var orderResult = await pageTreeService.GetNextSiblingOrderAsync(siteId, parentId, cancellationToken);
-                if (orderResult is Result<int, AeroError>.Ok orderOk)
+                if (pageTreeService is null)
                 {
-                    order = orderOk.Value;
+                    return Prelude.Fail<PageDocument, AeroError>(
+                        AeroError.DatabaseError("Page hierarchy service is required to create a child page."));
                 }
+
+                var pathResult = await pageTreeService.ComputePathAsync(siteId, parentId, page.Slug, ct: cancellationToken);
+                if (pathResult is Result<(string Path, int Depth), AeroError>.Failure pathFailure)
+                {
+                    return Prelude.Fail<PageDocument, AeroError>(pathFailure.Error);
+                }
+
+                var pathOk = (Result<(string Path, int Depth), AeroError>.Ok)pathResult;
+                path = pathOk.Value.Path;
+                depth = pathOk.Value.Depth;
+
+                var orderResult = await pageTreeService.GetNextSiblingOrderAsync(siteId, parentId, cancellationToken);
+                if (orderResult is Result<int, AeroError>.Failure orderFailure)
+                {
+                    return Prelude.Fail<PageDocument, AeroError>(orderFailure.Error);
+                }
+
+                order = ((Result<int, AeroError>.Ok)orderResult).Value;
             }
 
             page.ParentId = parentId;
@@ -348,6 +646,31 @@ public sealed class MartenPageContentService(
             {
                 logger.LogWarning("Validation failed creating page '{Title}' (slug={Slug}): {Errors}", request.Title, request.Slug ?? "(auto)", vf.Error);
                 return Prelude.Fail<PageDocument, AeroError>(vf.Error);
+            }
+
+            if (routeTemplateValidator is not null)
+            {
+                var routeValidation = await routeTemplateValidator.ValidateDraftAsync(page, cancellationToken);
+                if (routeValidation is Result<bool, AeroError>.Failure routeFailure)
+                    return routeFailure.Error;
+            }
+
+            var htmlValidation = await ValidateHtmlDraftAsync(page, cancellationToken);
+            if (htmlValidation is Result<bool, AeroError>.Failure htmlFailure)
+            {
+                return Prelude.Fail<PageDocument, AeroError>(htmlFailure.Error);
+            }
+
+            var sourcePlanResult = await PrepareDraftSourceAsync(
+                page,
+                request.DraftSource,
+                draftContent,
+                draftComposition,
+                requireSource: true,
+                cancellationToken);
+            if (sourcePlanResult is Result<DraftSourcePlan?, AeroError>.Failure sourceFailure)
+            {
+                return sourceFailure.Error;
             }
 
             // Reserve slug for public URL routing — use the full Path for
@@ -363,25 +686,26 @@ public sealed class MartenPageContentService(
                 previousSlug: null,
                 cancellationToken: cancellationToken);
 
-            // Start an event stream for versioning (projection handles document persistence).
-            // PageCreated establishes the page; PageContentUpdated carries blocks + layout.
-            session.Events.StartStream($"page-{page.Id}",
-                new PageCreated(siteId, page.Title, page.Slug, parentId, order, path, depth, page.PublicationState, page.Kind, page.Culture, page.TranslationGroupId));
-            session.Events.Append($"page-{page.Id}", new PageContentUpdated(
-                page.Title,
-                page.Slug,
-                page.Summary,
-                page.SeoTitle,
-                page.SeoDescription,
-                page.LayoutRegions,
-                page.Blocks,
-                Kind: page.Kind,
-                ShowHeaderNavigation: page.ShowHeaderNavigation,
-                HeaderImageUrl: page.HeaderImageUrl,
-                HideHeader: page.HideHeader,
-                HideFooter: page.HideFooter,
-                ShowChatAgent: page.ShowChatAgent,
-                BlockIdMap: page.BlockIdMap));
+            var now = DateTimeOffset.UtcNow;
+            page.ReplaceDraftContent(draftContent, draftComposition, now);
+            page.CreatedOn = now;
+            page.CreatedBy = actor ?? "system";
+            page.ModifiedBy = actor ?? "system";
+
+            var sourcePlan = ((Result<DraftSourcePlan?, AeroError>.Ok)sourcePlanResult).Value;
+            if (sourcePlan is not null)
+            {
+                var stageResult = StageDraftSource(page, sourcePlan.Source, now);
+                if (stageResult is Result<PageSourceVersionSnapshot, AeroError>.Failure stageFailure)
+                {
+                    return stageFailure.Error;
+                }
+
+                page.DraftSourceVersionId =
+                    ((Result<PageSourceVersionSnapshot, AeroError>.Ok)stageResult).Value.Id;
+            }
+
+            session.Store(page);
             await session.SaveChangesAsync(cancellationToken);
 
             // Publish events via Wolverine outbox
@@ -399,7 +723,8 @@ public sealed class MartenPageContentService(
         }
     }
 
-    public async Task<Result<PageDocument, AeroError>> UpdateAsync(long id, UpdatePageRequest request, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<PageDocument, AeroError>> UpdateAsync(long id, UpdatePageRequest request, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -412,23 +737,109 @@ public sealed class MartenPageContentService(
             }
 
             var oldSlug = page.Slug;
+            var oldPath = page.Path;
+            var oldParentId = page.ParentId;
+            PageRouteChangeImpact? routeImpact = null;
+            var candidateDraftContent = page.DraftContent;
+            var candidateDraftComposition = page.DraftComposition;
+            var draftChanged = request.DraftContentJson is not null
+                || request.DraftCompositionJson is not null;
+
+            if (!string.Equals(oldSlug, request.Slug, StringComparison.Ordinal)
+                || oldParentId != request.ParentId)
+            {
+                if (pageTreeService is null)
+                {
+                    return Prelude.Fail<PageDocument, AeroError>(
+                        AeroError.DatabaseError("Page hierarchy service is required to update a page route."));
+                }
+
+                var impactResult = await pageTreeService.GetRouteChangeImpactAsync(
+                    page.Id,
+                    request.ParentId,
+                    request.Slug,
+                    cancellationToken);
+                if (impactResult is Result<PageRouteChangeImpact, AeroError>.Failure impactFailure)
+                {
+                    return Prelude.Fail<PageDocument, AeroError>(impactFailure.Error);
+                }
+
+                routeImpact = ((Result<PageRouteChangeImpact, AeroError>.Ok)impactResult).Value;
+                if (routeImpact.RequiresDecision && request.PreviousPathBehavior is null)
+                {
+                    return Prelude.Fail<PageDocument, AeroError>(
+                        AeroError.ConflictError(
+                            "This route has previously been published. Choose whether to preserve the old URL as a permanent redirect."));
+                }
+            }
+
+            var rendererResult = ValidateRendererId(request.RendererId);
+            if (rendererResult is Result<string, AeroError>.Failure rendererFailure)
+            {
+                return Prelude.Fail<PageDocument, AeroError>(rendererFailure.Error);
+            }
+
+            var rendererId = ((Result<string, AeroError>.Ok)rendererResult).Value;
+            if (!string.Equals(
+                    PageRendererIds.NormalizeOrDefault(page.RendererId),
+                    rendererId,
+                    StringComparison.Ordinal))
+            {
+                return Prelude.Fail<PageDocument, AeroError>(
+                    AeroError.ConflictError(
+                        "Changing an existing page renderer requires an explicit conversion workflow."));
+            }
+
+            if (draftChanged)
+            {
+                var draftContentResult = request.DraftContentJson is null
+                    ? Prelude.Ok<HtmlPageContent, AeroError>(page.DraftContent)
+                    : DeserializeDraftContent(request.DraftContentJson);
+                if (draftContentResult is Result<HtmlPageContent, AeroError>.Failure draftFailure)
+                {
+                    return Prelude.Fail<PageDocument, AeroError>(draftFailure.Error);
+                }
+
+                var draftCompositionResult = request.DraftCompositionJson is null
+                    ? Prelude.Ok<PageCompositionDocument, AeroError>(page.DraftComposition)
+                    : DeserializeDraftComposition(request.DraftCompositionJson);
+                if (draftCompositionResult is Result<PageCompositionDocument, AeroError>.Failure compositionFailure)
+                {
+                    return Prelude.Fail<PageDocument, AeroError>(compositionFailure.Error);
+                }
+
+                candidateDraftContent =
+                    ((Result<HtmlPageContent, AeroError>.Ok)draftContentResult).Value;
+                candidateDraftComposition =
+                    ((Result<PageCompositionDocument, AeroError>.Ok)draftCompositionResult).Value;
+            }
 
             // Apply metadata update to the document
             ApplyUpdateRequest(page, request);
 
-            // Process editor blocks — map to layout regions and persist BlockBase entities
-            if (request.EditorBlocks is not null)
+            if (!string.Equals(oldSlug, page.Slug, StringComparison.Ordinal)
+                || oldParentId != page.ParentId)
             {
-                page.Blocks = request.EditorBlocks.ToList();
-                (page.LayoutRegions, page.BlockIdMap) = await ProcessEditorBlocks(
-                    request.EditorBlocks,
-                    page.BlockIdMap,
-                    cancellationToken);
-                logger.LogInformation("Mapped {BlockCount} editor blocks to layout regions for page {PageId}", request.EditorBlocks.Count, id);
-            }
-            else if (request.LayoutRegions is { Count: > 0 })
-            {
-                page.LayoutRegions = request.LayoutRegions.ToList();
+                if (pageTreeService is null)
+                {
+                    return Prelude.Fail<PageDocument, AeroError>(
+                        AeroError.DatabaseError("Page hierarchy service is required to update a page route."));
+                }
+
+                var pathResult = await pageTreeService.ComputePathAsync(
+                    page.SiteId,
+                    page.ParentId,
+                    page.Slug,
+                    excludePageId: page.Id,
+                    ct: cancellationToken);
+                if (pathResult is Result<(string Path, int Depth), AeroError>.Failure pathFailure)
+                {
+                    return Prelude.Fail<PageDocument, AeroError>(pathFailure.Error);
+                }
+
+                var path = ((Result<(string Path, int Depth), AeroError>.Ok)pathResult).Value;
+                page.Path = path.Path;
+                page.Depth = path.Depth;
             }
 
             // Validate the updated page
@@ -439,14 +850,50 @@ public sealed class MartenPageContentService(
                 return Prelude.Fail<PageDocument, AeroError>(vf.Error);
             }
 
+            if (routeTemplateValidator is not null)
+            {
+                var routeValidation = await routeTemplateValidator.ValidateDraftAsync(page, cancellationToken);
+                if (routeValidation is Result<bool, AeroError>.Failure routeFailure)
+                    return routeFailure.Error;
+            }
+
+            var htmlValidation = await ValidateHtmlDraftAsync(
+                page.SiteId,
+                page.Culture,
+                candidateDraftContent,
+                candidateDraftComposition,
+                cancellationToken);
+            if (htmlValidation is Result<bool, AeroError>.Failure htmlFailure)
+            {
+                return Prelude.Fail<PageDocument, AeroError>(htmlFailure.Error);
+            }
+
+            var sourcePlanResult = await PrepareDraftSourceAsync(
+                page,
+                request.DraftSource,
+                candidateDraftContent,
+                candidateDraftComposition,
+                requireSource: false,
+                cancellationToken);
+            if (sourcePlanResult is Result<DraftSourcePlan?, AeroError>.Failure sourceFailure)
+            {
+                return sourceFailure.Error;
+            }
+
+            if (draftChanged)
+            {
+                page.ReplaceDraftContent(
+                    candidateDraftContent,
+                    candidateDraftComposition,
+                    DateTimeOffset.UtcNow);
+            }
+
             // Reserve the new slug path (if changed) — uses full Path so
             // hierarchical pages like /parent/child route correctly.
-            if (oldSlug != request.Slug)
+            if (!string.Equals(oldPath, page.Path, StringComparison.Ordinal))
             {
-                var oldPublicSlug = page.Path.TrimStart('/');
-                var segments = oldPublicSlug.Split('/');
-                segments[^1] = request.Slug;
-                var newPublicSlug = string.Join('/', segments);
+                var oldPublicSlug = oldPath.TrimStart('/');
+                var newPublicSlug = page.Path.TrimStart('/');
 
                 await ContentSlugReservation.ReserveAsync(
                     session,
@@ -459,24 +906,77 @@ public sealed class MartenPageContentService(
                     cancellationToken);
             }
 
-            // Append update event for version history
-            session.Events.Append($"page-{id}", new PageContentUpdated(
-                Title: page.Title,
-                Slug: page.Slug,
-                Summary: page.Summary,
-                SeoTitle: page.SeoTitle,
-                SeoDescription: page.SeoDescription,
-                LayoutRegions: page.LayoutRegions,
-                Blocks: page.Blocks,
-                Kind: page.Kind,
-                ShowHeaderNavigation: page.ShowHeaderNavigation,
-                HeaderImageUrl: page.HeaderImageUrl,
-                HideHeader: page.HideHeader,
-                HideFooter: page.HideFooter,
-                ShowChatAgent: page.ShowChatAgent,
-                BlockIdMap: page.BlockIdMap));
+            page.ModifiedOn = DateTimeOffset.UtcNow;
+            page.ModifiedBy = actor ?? "system";
 
+            if (!string.Equals(oldPath, page.Path, StringComparison.Ordinal))
+            {
+                if (pageTreeService is not null)
+                {
+                    var descendantsResult = await pageTreeService.UpdateDescendantPathsAsync(
+                        page.Id,
+                        oldPath,
+                        page.Path,
+                        cancellationToken);
+                    if (descendantsResult is Result<bool, AeroError>.Failure descendantsFailure)
+                    {
+                        return Prelude.Fail<PageDocument, AeroError>(descendantsFailure.Error);
+                    }
+                }
+            }
+
+            PageRouteAliasStageResult? aliasStage = null;
+            if (routeImpact?.RequiresDecision == true)
+            {
+                if (aliasWriter is null)
+                {
+                    return Prelude.Fail<PageDocument, AeroError>(
+                        AeroError.ConfigurationError("The page route alias writer is not configured."));
+                }
+
+                var aliasResult = await aliasWriter.StageAsync(
+                    session,
+                    routeImpact.PreviouslyPublishedRoutes
+                        .Select(item => new PageRouteAliasCandidate(
+                            item.PageId,
+                            page.SiteId,
+                            item.Culture,
+                            item.OldPath,
+                            item.NewPath,
+                            request.PreviousPathBehavior == PreviousPathBehavior.CreatePermanentRedirect))
+                        .ToList(),
+                    cancellationToken);
+                if (aliasResult is Result<PageRouteAliasStageResult, AeroError>.Failure aliasFailure)
+                {
+                    return Prelude.Fail<PageDocument, AeroError>(aliasFailure.Error);
+                }
+
+                aliasStage = ((Result<PageRouteAliasStageResult, AeroError>.Ok)aliasResult).Value;
+            }
+
+            var sourcePlan = ((Result<DraftSourcePlan?, AeroError>.Ok)sourcePlanResult).Value;
+            if (sourcePlan is not null)
+            {
+                var stageResult = StageDraftSource(
+                    page,
+                    sourcePlan.Source,
+                    page.ModifiedOn ?? DateTimeOffset.UtcNow);
+                if (stageResult is Result<PageSourceVersionSnapshot, AeroError>.Failure stageFailure)
+                {
+                    return stageFailure.Error;
+                }
+
+                page.DraftSourceVersionId =
+                    ((Result<PageSourceVersionSnapshot, AeroError>.Ok)stageResult).Value.Id;
+            }
+
+            session.Store(page);
             await session.SaveChangesAsync(cancellationToken);
+
+            if (aliasStage?.HasChanges == true && aliasWriter is not null)
+            {
+                await aliasWriter.OnCommittedAsync(CancellationToken.None);
+            }
 
             // Publish events via Wolverine outbox
             await bus.PublishAsync(new PageViewModelUpdated(
@@ -489,6 +989,14 @@ public sealed class MartenPageContentService(
 
             await bus.PublishAsync(new PageContentUpdatedEvent(id, _siteContext.SiteId, request.Slug, oldSlug));
 
+            if (aliasStage?.HasChanges == true)
+            {
+                await bus.PublishAsync(new PageRouteAliasesChangedEvent(
+                    page.SiteId,
+                    page.Culture,
+                    DateTimeOffset.UtcNow));
+            }
+
             logger.LogInformation("Updated page {PageId}: {Title} (slug={Slug})", id, page.Title, page.Slug);
             return Prelude.Ok<PageDocument, AeroError>(page);
         }
@@ -499,7 +1007,8 @@ public sealed class MartenPageContentService(
         }
     }
 
-    public async Task<Result<bool, AeroError>> DeleteAsync(long id, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<bool, AeroError>> DeleteAsync(long id, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -509,15 +1018,13 @@ public sealed class MartenPageContentService(
                 return Prelude.Fail<bool, AeroError>(AeroError.NotFoundError($"Page with id '{id}' not found or access denied"));
 
             var reservation = await session.Query<ContentSlugDocument>()
-                .FirstOrDefaultAsync(x => x.OwnerId == id && x.OwnerType == ContentSlugOwnerType.Page && x.SiteId == _siteContext.SiteId, token: cancellationToken);
+                .FirstOrDefaultAsync(x => x.OwnerId == id && x.OwnerType == ContentSlugOwnerType.Page && x.SiteId == _siteContext.SiteId, cancellationToken);
 
             if (reservation is not null)
             {
                 session.Delete(reservation);
             }
 
-            // Append delete event for version history, then soft-delete via Marten ISoftDeleted
-            session.Events.Append($"page-{id}", new PageDeleted(null));
             session.Delete(page);
 
             await session.SaveChangesAsync(cancellationToken);
@@ -535,7 +1042,8 @@ public sealed class MartenPageContentService(
         }
     }
 
-    public async Task<Result<bool, AeroError>> DeleteAsync(long id, bool deleteDescendants, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<bool, AeroError>> DeleteAsync(long id, bool deleteDescendants, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -547,8 +1055,7 @@ public sealed class MartenPageContentService(
             {
                 // Unpublish the parent page — children remain as-is
                 var previousState = page.PublicationState;
-                page.PublicationState = ContentPublicationState.Draft;
-                session.Events.Append($"page-{id}", new PageStateChanged(ContentPublicationState.Draft));
+                page.UnpublishContent(DateTimeOffset.UtcNow);
                 session.Store(page);
                 await session.SaveChangesAsync(cancellationToken);
                 logger.LogInformation("Unpublished page {PageId} (was {PreviousState})", id, previousState);
@@ -578,11 +1085,10 @@ public sealed class MartenPageContentService(
                 var reservation = await session.Query<ContentSlugDocument>()
                     .FirstOrDefaultAsync(x => x.OwnerId == doc.Id
                         && x.OwnerType == ContentSlugOwnerType.Page
-                        && x.SiteId == _siteContext.SiteId, token: cancellationToken);
+                        && x.SiteId == _siteContext.SiteId, cancellationToken);
                 if (reservation is not null)
                     session.Delete(reservation);
 
-                session.Events.Append($"page-{doc.Id}", new PageDeleted(null));
                 session.Delete(doc);
             }
 
@@ -597,23 +1103,36 @@ public sealed class MartenPageContentService(
         }
     }
 
-    public async Task<Result<int, AeroError>> DeleteMultipleAsync(IReadOnlyList<long> ids, bool deleteDescendants, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<int, AeroError>> DeleteMultipleAsync(IReadOnlyList<long> ids, bool deleteDescendants, CancellationToken cancellationToken = default)
     {
         if (ids.Count == 0)
             return Prelude.Ok<int, AeroError>(0);
 
         try
         {
-            var idList = ids.ToList();
+            var requestedIds = ids.Distinct().ToList();
+            var requestedPages = await session.Query<PageDocument>()
+                .Where(x => x.SiteId == _siteContext.SiteId
+                    && requestedIds.Contains(x.Id)
+                    && x.Deleted == false)
+                .ToListAsync(cancellationToken);
+
+            // Validate the entire request before staging any deletion. This makes a
+            // mixed-site or partially missing batch fail atomically and conceal which
+            // identifier was outside the authorized site.
+            if (requestedPages.Count != requestedIds.Count)
+            {
+                return Prelude.Fail<int, AeroError>(
+                    AeroError.NotFoundError("One or more pages were not found or access was denied."));
+            }
+
+            var idList = requestedIds.ToList();
 
             // If cascade requested, expand the id list to include all descendants
             if (deleteDescendants)
             {
-                var pages = await session.Query<PageDocument>()
-                    .Where(x => x.SiteId == _siteContext.SiteId && idList.Contains(x.Id) && x.Deleted == false)
-                    .ToListAsync(cancellationToken);
-
-                foreach (var page in pages)
+                foreach (var page in requestedPages)
                 {
                     var prefix = page.Path == "/" ? "/" : page.Path.TrimEnd('/') + "/";
                     var descendants = await session.Query<PageDocument>()
@@ -637,10 +1156,6 @@ public sealed class MartenPageContentService(
                 && idList.Contains(x.OwnerId)
                 && x.OwnerType == ContentSlugOwnerType.Page);
 
-            // Append PageDeleted events to each stream (audit trail)
-            foreach (var id in idList)
-                session.Events.Append($"page-{id}", new PageDeleted(null));
-
             await session.SaveChangesAsync(cancellationToken);
             logger.LogInformation("Bulk-deleted {Count} pages (deleteDescendants={Cascade})", idList.Count, deleteDescendants);
             return Prelude.Ok<int, AeroError>(idList.Count);
@@ -652,7 +1167,8 @@ public sealed class MartenPageContentService(
         }
     }
 
-    public async Task<Result<int, AeroError>> DeleteTranslationGroupAsync(long translationGroupId, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<int, AeroError>> DeleteTranslationGroupAsync(long translationGroupId, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -664,7 +1180,9 @@ public sealed class MartenPageContentService(
 
             if (variants.Count == 0)
             {
-                return Prelude.Ok<int, AeroError>(0);
+                return Prelude.Fail<int, AeroError>(
+                    AeroError.NotFoundError(
+                        $"Page translation group '{translationGroupId}' was not found or access was denied."));
             }
 
             var ids = variants.Select(x => x.Id).ToList();
@@ -677,11 +1195,6 @@ public sealed class MartenPageContentService(
                 && ids.Contains(x.OwnerId)
                 && x.OwnerType == ContentSlugOwnerType.Page);
 
-            foreach (var id in ids)
-            {
-                session.Events.Append($"page-{id}", new PageDeleted(null));
-            }
-
             await session.SaveChangesAsync(cancellationToken);
             logger.LogInformation("Deleted page translation group {TranslationGroupId} with {Count} variants", translationGroupId, ids.Count);
             return Prelude.Ok<int, AeroError>(ids.Count);
@@ -693,14 +1206,35 @@ public sealed class MartenPageContentService(
         }
     }
 
-    public async Task<Result<PageDocument, AeroError>> SaveAsync(PageDocument page, CancellationToken cancellationToken = default)
+/// <inheritdoc />
+public Task<Result<PageDocument, AeroError>> SaveAsync(
+        PageDocument page,
+        CancellationToken cancellationToken = default)
+        => SaveAsync(page, _siteContext.SiteId, cancellationToken);
+
+    /// <inheritdoc />
+public async Task<Result<PageDocument, AeroError>> SaveAsync(
+        PageDocument page,
+        long authorizedSiteId,
+        CancellationToken cancellationToken = default)
     {
         try
         {
             ArgumentNullException.ThrowIfNull(page);
+            if (authorizedSiteId <= 0)
+            {
+                return Prelude.Fail<PageDocument, AeroError>(
+                    AeroError.ValidationError(["The authorized site identifier must be positive."]));
+            }
+
             if (page.SiteId == 0)
             {
-                page.SiteId = _siteContext.SiteId;
+                page.SiteId = authorizedSiteId;
+            }
+            else if (page.SiteId != authorizedSiteId)
+            {
+                return Prelude.Fail<PageDocument, AeroError>(
+                    AeroError.NotFoundError($"Page with id '{page.Id}' not found or access denied"));
             }
 
             var validationResult = await ValidatePage(page);
@@ -710,8 +1244,15 @@ public sealed class MartenPageContentService(
                 return Prelude.Fail<PageDocument, AeroError>(vf.Error);
             }
 
+            var htmlValidation = await ValidateHtmlDraftAsync(page, cancellationToken);
+            if (htmlValidation is Result<bool, AeroError>.Failure htmlFailure)
+            {
+                logger.LogWarning("HTML draft validation failed saving page {PageId}: {Errors}", page.Id, htmlFailure.Error);
+                return Prelude.Fail<PageDocument, AeroError>(htmlFailure.Error);
+            }
+
             var existingPage = await session.LoadAsync<PageDocument>(page.Id, cancellationToken);
-            if (existingPage is not null && existingPage.SiteId != _siteContext.SiteId)
+            if (existingPage is not null && existingPage.SiteId != authorizedSiteId)
             {
                 return Prelude.Fail<PageDocument, AeroError>(AeroError.NotFoundError($"Page with id '{page.Id}' not found or access denied"));
             }
@@ -720,21 +1261,14 @@ public sealed class MartenPageContentService(
             var oldSlug = existingPage?.Slug;
             if (existingPage is not null && !ReferenceEquals(page, existingPage))
             {
-                ApplyPersistedValues(page, existingPage);
+                ApplyDraftMetadata(page, existingPage);
             }
+
+            var now = DateTimeOffset.UtcNow;
+            targetPage.ReplaceDraftContent(page.DraftContent, page.DraftComposition, now);
 
             targetPage.Culture = ContentSlugDocument.NormalizeCulture(targetPage.Culture);
             targetPage.TranslationGroupId ??= targetPage.Id;
-
-            // If the caller provided editor blocks but no layout regions, map them now.
-            // This handles both new pages (no existing) and updates where blocks were
-            // added but not yet persisted as BlockBase entities.
-            if (targetPage.Blocks.Count > 0 && targetPage.LayoutRegions.Count == 0)
-            {
-                (targetPage.LayoutRegions, targetPage.BlockIdMap) = await ProcessEditorBlocks(
-                    targetPage.Blocks, targetPage.BlockIdMap, cancellationToken);
-                logger.LogInformation("Generated layout regions from {BlockCount} blocks for page {PageId}", targetPage.Blocks.Count, targetPage.Id);
-            }
 
             var targetPublicSlug = targetPage.Path.TrimStart('/');
             await ContentSlugReservation.ReserveAsync(
@@ -742,45 +1276,27 @@ public sealed class MartenPageContentService(
                 targetPage.Id,
                 ContentSlugOwnerType.Page,
                 targetPublicSlug,
-                targetPage.SiteId,
+                authorizedSiteId,
                 targetPage.Culture,
                 oldSlug,  // oldSlug is the leaf; reservation handles full-path matching
                 cancellationToken);
 
-            var now = DateTimeOffset.UtcNow;
             var existingCreatedOn = existingPage?.CreatedOn;
             targetPage.CreatedOn = existingCreatedOn is null || existingCreatedOn == default ? now : existingCreatedOn.Value;
-            targetPage.ModifiedOn = now;
             targetPage.ModifiedBy = actor ?? "system";
-            targetPage.PublishedOn = targetPage.PublicationState == ContentPublicationState.Published
-                ? existingPage?.PublishedOn ?? now
-                : null;
 
-            // Append events so the inline projection persists the page document.
-            // PageCreated for new pages; PageContentUpdated carries blocks + layout regions.
+            // Saving edits only the draft. Publication is an explicit workflow
+            // operation that owns PublishedContent and publication versioning.
             if (existingPage is null)
             {
-                session.Events.StartStream($"page-{targetPage.Id}",
-                    new PageCreated(targetPage.SiteId, targetPage.Title, targetPage.Slug,
-                                    targetPage.ParentId, targetPage.Order, targetPage.Path, targetPage.Depth,
-                                    targetPage.PublicationState, targetPage.Kind, targetPage.Culture, targetPage.TranslationGroupId));
+                targetPage.PublicationState = ContentPublicationState.Draft;
+                targetPage.PublishedContent = null;
+                targetPage.PublishedComposition = null;
+                targetPage.PublishedOn = null;
+                targetPage.PublishedVersion = 0;
             }
-            session.Events.Append($"page-{targetPage.Id}", new PageContentUpdated(
-                targetPage.Title,
-                targetPage.Slug,
-                targetPage.Summary,
-                targetPage.SeoTitle,
-                targetPage.SeoDescription,
-                targetPage.LayoutRegions,
-                targetPage.Blocks,
-                Kind: targetPage.Kind,
-                ShowHeaderNavigation: targetPage.ShowHeaderNavigation,
-                HeaderImageUrl: targetPage.HeaderImageUrl,
-                HideHeader: targetPage.HideHeader,
-                HideFooter: targetPage.HideFooter,
-                ShowChatAgent: targetPage.ShowChatAgent,
-                BlockIdMap: targetPage.BlockIdMap));
 
+            session.Store(targetPage);
             await session.SaveChangesAsync(cancellationToken);
 
             // Publish rich event + keep lean events for existing subscribers
@@ -809,82 +1325,6 @@ public sealed class MartenPageContentService(
         }
     }
 
-    /// <summary>
-    /// Maps editor blocks to <see cref="BlockBase"/> entities, persists them via
-    /// <see cref="IBlockService"/>, and produces an ordered list of
-    /// <see cref="LayoutRegion"/>s.  Uses <paramref name="existingMap"/> to reuse
-    /// block IDs for blocks that have been saved before (keyed by
-    /// <see cref="EditorBlock.EditorId"/>), avoiding orphaned duplicate blocks on
-    /// every save.  Returns the updated map together with the layout regions.
-    /// </summary>
-    /// <param name="editorBlocks">The current set of editor blocks from the client.</param>
-    /// <param name="existingMap">
-    /// The previous <c>EditorId → BlockId</c> map (may be empty on first save).
-    /// </param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>
-    /// A tuple containing the generated <see cref="LayoutRegion"/> list and the
-    /// updated <see cref="PageDocument.BlockIdMap"/>.
-    /// </returns>
-    private async Task<(List<LayoutRegion> LayoutRegions, Dictionary<string, long> BlockIdMap)>
-        ProcessEditorBlocks(
-            IReadOnlyList<EditorBlock> editorBlocks,
-            Dictionary<string, long> existingMap,
-            CancellationToken cancellationToken)
-    {
-        var newMap = new Dictionary<string, long>();
-        var placements = new List<BlockPlacement>();
-        int order = 0;
-
-        foreach (var eb in editorBlocks)
-        {
-            var block = EditorBlockMapper.MapBlock(eb);
-            if (block is null)
-                continue;
-
-            if (!string.IsNullOrEmpty(eb.EditorId) && existingMap.TryGetValue(eb.EditorId, out var existingBlockId))
-            {
-                // Block already exists — update in-place (upsert via Marten)
-                block.Id = existingBlockId;
-                await blockService.SaveAsync(block, cancellationToken);
-                newMap[eb.EditorId] = existingBlockId;
-            }
-            else
-            {
-                // First-time save — get a fresh Snowflake ID
-                block.Id = Snowflake.NewId();
-                var saved = await blockService.SaveAsync(block, cancellationToken);
-                newMap[eb.EditorId] = saved.Id;
-            }
-
-            placements.Add(new BlockPlacement
-            {
-                BlockId = block.Id,
-                BlockType = block.BlockType,
-                Order = order++
-            });
-        }
-
-        // Put all editor blocks into a single full-width column in the "Main" region
-        var column = new LayoutColumn
-        {
-            Width = 12,
-            Blocks = placements
-        };
-
-        var regions = new List<LayoutRegion>
-        {
-            new()
-            {
-                Name = "Main",
-                Order = 0,
-                Columns = [column]
-            }
-        };
-
-        return (regions, newMap);
-    }
-
     private static async Task<Result<bool, AeroError>> ValidatePage(PageDocument page)
     {
         var validator = new PageDocumentValidator();
@@ -896,6 +1336,57 @@ public sealed class MartenPageContentService(
         return Prelude.Ok<bool, AeroError>(true);
     }
 
+    private async Task<Result<bool, AeroError>> ValidateHtmlDraftAsync(
+        PageDocument page,
+        CancellationToken cancellationToken) => await ValidateHtmlDraftAsync(
+            page.SiteId,
+            page.Culture,
+            page.DraftContent,
+            page.DraftComposition,
+            cancellationToken);
+
+    private async Task<Result<bool, AeroError>> ValidateHtmlDraftAsync(
+        long siteId,
+        string culture,
+        HtmlPageContent draftContent,
+        PageCompositionDocument draftComposition,
+        CancellationToken cancellationToken)
+    {
+        var contentValidation = contentValidator.Validate(draftContent);
+        if (contentValidation is Result<bool>.Failure contentFailure)
+        {
+            return Prelude.Fail<bool, AeroError>(contentFailure.Error);
+        }
+
+        var compositionValidation = await PageCompositionValidationPipeline.ValidateAsync(
+            new Aero.Cms.Abstractions.Content.Views.ContentViewScope(_siteContext.TenantId, siteId),
+            culture,
+            draftContent,
+            draftComposition,
+            ContentReferenceValidationMode.Authoring,
+            contentReferenceValidator,
+            registeredFragmentRegistry,
+            cancellationToken);
+        if (compositionValidation is Result<bool, AeroError>.Failure compositionFailure)
+        {
+            return Prelude.Fail<bool, AeroError>(compositionFailure.Error);
+        }
+
+        var profileResult = await styleProfileResolver.ResolveAsync(
+            siteId,
+            cancellationToken);
+        if (profileResult is Result<IStyleProfile, AeroError>.Failure profileFailure)
+        {
+            return Prelude.Fail<bool, AeroError>(profileFailure.Error);
+        }
+
+        var styleProfile = ((Result<IStyleProfile, AeroError>.Ok)profileResult).Value;
+        var styleCompilation = styleCompiler.Compile(draftContent, styleProfile);
+        return styleCompilation is Result<CompiledPageStyles>.Failure styleFailure
+            ? Prelude.Fail<bool, AeroError>(styleFailure.Error)
+            : Prelude.Ok<bool, AeroError>(true);
+    }
+
     private static void ApplyUpdateRequest(PageDocument page, UpdatePageRequest request)
     {
         page.Title = request.Title;
@@ -903,70 +1394,301 @@ public sealed class MartenPageContentService(
         page.Summary = request.Summary;
         page.SeoTitle = request.SeoTitle;
         page.SeoDescription = request.SeoDescription;
-        page.PublicationState = request.PublicationState;
+        page.IncludeInSearch = request.IncludeInSearch;
+        page.IncludeInPublicAi = request.IncludeInPublicAi;
         page.ShowInNavMenu = request.ShowInNavMenu;
         page.ShowHeaderNavigation = request.ShowHeaderNavigation;
         page.HideFooter = request.HideFooter;
         page.ShowChatAgent = request.ShowChatAgent;
+        page.ParentId = request.ParentId;
+        page.RendererId = PageRendererIds.NormalizeOrDefault(request.RendererId);
+        page.DraftRouteTemplate = NormalizeRouteTemplate(request.RouteTemplate);
     }
 
-    private static void ApplyPersistedValues(PageDocument source, PageDocument target)
+    private static string? NormalizeRouteTemplate(string? routeTemplate)
+        => string.IsNullOrWhiteSpace(routeTemplate) ? null : routeTemplate.Trim();
+
+    private Result<string, AeroError> ValidateRendererId(string? rendererId)
+    {
+        var normalized = PageRendererIds.NormalizeOrDefault(rendererId);
+        if (!PageRendererIds.IsValid(normalized))
+        {
+            return Prelude.Fail<string, AeroError>(
+                AeroError.ValidationError(["The page renderer identifier is invalid."]));
+        }
+
+        if (pageRendererRegistry is null)
+        {
+            return string.Equals(normalized, PageRendererIds.AeroComposition, StringComparison.Ordinal)
+                ? Prelude.Ok<string, AeroError>(normalized)
+                : Prelude.Fail<string, AeroError>(
+                    AeroError.ValidationError(
+                        [$"No page renderer registry can resolve '{normalized}'."]));
+        }
+
+        return pageRendererRegistry.Resolve(normalized) is Result<IPageRenderer>.Failure failure
+            ? Prelude.Fail<string, AeroError>(failure.Error)
+            : Prelude.Ok<string, AeroError>(normalized);
+    }
+
+    private async Task<Result<DraftSourcePlan?, AeroError>> PrepareDraftSourceAsync(
+        PageDocument page,
+        string? draftSource,
+        HtmlPageContent draftContent,
+        PageCompositionDocument draftComposition,
+        bool requireSource,
+        CancellationToken cancellationToken)
+    {
+        var rendererId = PageRendererIds.NormalizeOrDefault(page.RendererId);
+        if (string.Equals(rendererId, PageRendererIds.AeroComposition, StringComparison.Ordinal))
+        {
+            if (draftSource is not null)
+            {
+                return AeroError.ValidationError(
+                    ["Aero composition pages cannot include draft source."]);
+            }
+
+            if (page.DraftSourceVersionId is not null
+                || page.PublishedSourceVersionId is not null)
+            {
+                return AeroError.ValidationError(
+                    ["Aero composition pages cannot reference page source versions."]);
+            }
+
+            return Prelude.Ok<DraftSourcePlan?, AeroError>(null);
+        }
+
+        if (pageRendererRegistry is null)
+        {
+            return AeroError.ConfigurationError(
+                "The page renderer registry is not configured.");
+        }
+
+        var rendererResult = pageRendererRegistry.Resolve(rendererId);
+        if (rendererResult is Result<IPageRenderer>.Failure rendererFailure)
+        {
+            return rendererFailure.Error;
+        }
+
+        var renderer = ((Result<IPageRenderer>.Ok)rendererResult).Value;
+        if (!renderer.Descriptor.RequiresSource)
+        {
+            return draftSource is null
+                ? Prelude.Ok<DraftSourcePlan?, AeroError>(null)
+                : AeroError.ValidationError(
+                    [$"Renderer '{rendererId}' does not accept inline page source."]);
+        }
+
+        if (draftSource is null)
+        {
+            if (requireSource || page.DraftSourceVersionId is null)
+            {
+                return AeroError.ValidationError(
+                    [$"{renderer.Descriptor.DisplayName} pages require non-blank draft source."]);
+            }
+
+            return Prelude.Ok<DraftSourcePlan?, AeroError>(null);
+        }
+
+        if (string.IsNullOrWhiteSpace(draftSource))
+        {
+            return AeroError.ValidationError(
+                [$"{renderer.Descriptor.DisplayName} pages require non-blank draft source."]);
+        }
+
+        if (Encoding.UTF8.GetByteCount(draftSource) > MaximumDraftSourceLengthBytes)
+        {
+            return AeroError.ValidationError(
+                [$"Page draft source cannot exceed {MaximumDraftSourceLengthBytes} UTF-8 bytes."]);
+        }
+
+        if (!requireSource && page.DraftSourceVersionId is not null)
+        {
+            if (pageSourceVersionStore is null)
+            {
+                return AeroError.ConfigurationError(
+                    "The page source version store is not configured.");
+            }
+
+            var currentResult = await pageSourceVersionStore.LoadAsync(
+                page.DraftSourceVersionId,
+                page.SiteId,
+                page.Id,
+                rendererId,
+                cancellationToken);
+            if (currentResult is Result<PageSourceVersionSnapshot?>.Failure currentFailure)
+            {
+                return currentFailure.Error;
+            }
+
+            if (((Result<PageSourceVersionSnapshot?>.Ok)currentResult).Value is { } current
+                && string.Equals(current.Source, draftSource, StringComparison.Ordinal))
+            {
+                return Prelude.Ok<DraftSourcePlan?, AeroError>(null);
+            }
+        }
+
+        if (pageRendererRegistry is null || pageContentQueryResolver is null)
+        {
+            return AeroError.ConfigurationError(
+                "Page source preview dependencies are not configured.");
+        }
+
+        var contentQueriesResult = await pageContentQueryResolver.ResolveAsync(
+            page.SiteId,
+            page.Culture,
+            draftComposition.ContentQueries,
+            includeDrafts: true,
+            cancellationToken);
+        if (contentQueriesResult is Result<PageContentQueryResolution>.Failure queryFailure)
+        {
+            return queryFailure.Error;
+        }
+
+        var sourceHash = ComputeSourceHash(draftSource);
+        var renderResult = await renderer.RenderAsync(
+            new PageRenderRequest(
+                new PageRenderMetadata(
+                    page.Id,
+                    page.SiteId,
+                    rendererId,
+                    page.Title,
+                    page.Slug,
+                    page.Path,
+                    page.Culture),
+                new PageRenderSource(0, rendererId, draftSource, sourceHash),
+                draftContent,
+                draftComposition,
+                ImmutableDictionary<long, int>.Empty,
+                ((Result<PageContentQueryResolution>.Ok)contentQueriesResult).Value,
+                IsPreview: true),
+            cancellationToken);
+        if (renderResult is Result<RenderedPage>.Failure renderFailure)
+        {
+            return renderFailure.Error;
+        }
+
+        return Prelude.Ok<DraftSourcePlan?, AeroError>(new DraftSourcePlan(draftSource));
+    }
+
+    private Result<PageSourceVersionSnapshot, AeroError> StageDraftSource(
+        PageDocument page,
+        string exactSource,
+        DateTimeOffset createdOn)
+    {
+        if (pageSourceVersionStore is null)
+        {
+            return AeroError.ConfigurationError(
+                "The page source version store is not configured.");
+        }
+
+        var result = pageSourceVersionStore.Stage(
+            new PageSourceVersionWriteRequest(
+                page.SiteId,
+                page.Id,
+                PageRendererIds.NormalizeOrDefault(page.RendererId),
+                exactSource,
+                createdOn,
+                actor ?? "system"));
+        return result switch
+        {
+            Result<PageSourceVersionSnapshot>.Ok ok =>
+                Prelude.Ok<PageSourceVersionSnapshot, AeroError>(ok.Value),
+            Result<PageSourceVersionSnapshot>.Failure failure =>
+                Prelude.Fail<PageSourceVersionSnapshot, AeroError>(failure.Error),
+            _ => Prelude.Fail<PageSourceVersionSnapshot, AeroError>(
+                AeroError.DatabaseError("Unexpected page source staging result."))
+        };
+    }
+
+    private static string ComputeSourceHash(string source)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source)))
+            .ToLowerInvariant();
+
+    private sealed record DraftSourcePlan(string Source);
+
+    private static Result<HtmlPageContent, AeroError> DeserializeDraftContent(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return Prelude.Ok<HtmlPageContent, AeroError>(new HtmlPageContent());
+        }
+
+        try
+        {
+            var content = JsonSerializer.Deserialize(json, HtmlJsonContext.Default.HtmlPageContent);
+            return content is null
+                ? Prelude.Fail<HtmlPageContent, AeroError>(
+                    AeroError.ValidationError(["The page draft content payload was empty."]))
+                : Prelude.Ok<HtmlPageContent, AeroError>(content);
+        }
+        catch (JsonException exception)
+        {
+            return Prelude.Fail<HtmlPageContent, AeroError>(
+                AeroError.ValidationError([$"The page draft content payload is invalid: {exception.Message}"]));
+        }
+    }
+
+    private static Result<PageCompositionDocument, AeroError> DeserializeDraftComposition(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return Prelude.Ok<PageCompositionDocument, AeroError>(new PageCompositionDocument());
+        }
+
+        try
+        {
+            var composition = JsonSerializer.Deserialize(
+                json,
+                PageCompositionJsonContext.Default.PageCompositionDocument);
+            return composition is null
+                ? Prelude.Fail<PageCompositionDocument, AeroError>(
+                    AeroError.ValidationError(["The page draft composition payload was empty."]))
+                : Prelude.Ok<PageCompositionDocument, AeroError>(composition);
+        }
+        catch (JsonException exception)
+        {
+            return Prelude.Fail<PageCompositionDocument, AeroError>(
+                AeroError.ValidationError(
+                    [$"The page draft composition payload is invalid: {exception.Message}"]));
+        }
+    }
+
+    private static void ApplyDraftMetadata(PageDocument source, PageDocument target)
     {
         target.Kind = source.Kind;
+        target.RendererId = PageRendererIds.NormalizeOrDefault(source.RendererId);
         target.Slug = source.Slug;
         target.Title = source.Title;
         target.Summary = source.Summary;
         target.SeoTitle = source.SeoTitle;
         target.SeoDescription = source.SeoDescription;
-        target.LayoutRegions = source.LayoutRegions;
-        target.Blocks = source.Blocks;
-        target.BlockIdMap = source.BlockIdMap;
-        target.PublicationState = source.PublicationState;
         target.ShowInNavMenu = source.ShowInNavMenu;
         target.ShowHeaderNavigation = source.ShowHeaderNavigation;
         target.HeaderImageUrl = source.HeaderImageUrl;
         target.HideHeader = source.HideHeader;
         target.HideFooter = source.HideFooter;
         target.ShowChatAgent = source.ShowChatAgent;
+        target.DraftRouteTemplate = source.DraftRouteTemplate;
     }
 
     private string BuildCacheKey(string suffix)
         => $"cms:page:{_siteContext.SiteId}:{suffix}";
 
-    private async Task<ContentSlugDocument?> FindSlugReservationAsync(
-        string normalizedSlug,
-        string culture,
-        CancellationToken cancellationToken)
-        => await session.Query<ContentSlugDocument>()
-            .FirstOrDefaultAsync(x =>
-                x.SiteId == _siteContext.SiteId &&
-                x.Culture == culture &&
-                string.Equals(normalizedSlug, x.NormalizedSlug, StringComparison.OrdinalIgnoreCase),
-                token: cancellationToken);
-
-    private async Task<ContentSlugDocument?> FindDefaultCultureSlugReservationAsync(
-        string normalizedSlug,
-        string culture,
-        CancellationToken cancellationToken)
-    {
-        var defaultCulture = await GetSiteDefaultCultureAsync(cancellationToken);
-        if (string.Equals(culture, defaultCulture, StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        return await FindSlugReservationAsync(normalizedSlug, defaultCulture, cancellationToken);
-    }
-
     private async Task<PageDocument?> FindDirectPageAsync(
         string pathToMatch,
         string culture,
         CancellationToken cancellationToken)
-        => await session.Query<PageDocument>()
-            .FirstOrDefaultAsync(x =>
-                x.SiteId == _siteContext.SiteId &&
-                x.Culture == culture &&
-                string.Equals(pathToMatch, x.Path, StringComparison.OrdinalIgnoreCase) &&
-                x.PublicationState == ContentPublicationState.Published,
-                token: cancellationToken);
+    {
+        var candidates = await session.Query<PageDocument>()
+            .Where(candidate => candidate.SiteId == _siteContext.SiteId)
+            .ToListAsync(cancellationToken);
+        return candidates.FirstOrDefault(candidate =>
+            candidate.PublicationState == ContentPublicationState.Published
+            && !candidate.Deleted
+            && string.Equals(candidate.Path, pathToMatch, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(candidate.Culture, culture, StringComparison.OrdinalIgnoreCase));
+    }
 
     private async Task<PageDocument?> FindDefaultCultureDirectPageAsync(
         string pathToMatch,
@@ -1011,7 +1733,7 @@ public sealed class MartenPageContentService(
         CancellationToken cancellationToken)
     {
         var sourceParent = await session.LoadAsync<PageDocument>(sourceParentId, cancellationToken);
-        if (sourceParent is null)
+        if (sourceParent is null || sourceParent.SiteId != _siteContext.SiteId || sourceParent.Deleted)
         {
             return null;
         }
@@ -1028,11 +1750,11 @@ public sealed class MartenPageContentService(
 
         return await session.Query<PageDocument>()
             .FirstOrDefaultAsync(x =>
-                x.SiteId == sourceParent.SiteId &&
+                x.SiteId == _siteContext.SiteId &&
                 x.TranslationGroupId == sourceParent.TranslationGroupId &&
                 x.Culture == targetCulture &&
                 x.Deleted == false,
-                token: cancellationToken);
+                cancellationToken);
     }
 
     private static string GetCurrentCulture(string? culture = null)

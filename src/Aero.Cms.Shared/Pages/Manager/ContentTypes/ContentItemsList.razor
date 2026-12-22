@@ -6,17 +6,20 @@
 <PageTitle>@_typeName</PageTitle>
 
 <div class="pe-page-content space-y-6">
-    <div class="flex items-center justify-between gap-4">
+    <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
             <p class="text-xs font-semibold uppercase tracking-wide" style="color: var(--pe-text-muted);">@L["Content entries"]</p>
             <h1 class="text-2xl font-bold pe-heading">@_typeName</h1>
             <p class="mt-1 text-sm pe-description">@HeaderDescription</p>
         </div>
-        <div class="flex gap-3">
-            <RadzenTextBox Placeholder="@L["Search {0}...", _typeName.ToLowerInvariant()]"
-                           Value="@_searchText"
-                           ValueChanged="@OnSearchChanged"
-                           class="w-64" />
+        <div class="flex w-full flex-col gap-3 sm:w-auto sm:flex-row">
+            @if (!_isHierarchical)
+            {
+                <RadzenTextBox Placeholder="@L["Search {0}...", _typeName.ToLowerInvariant()]"
+                               Value="@_searchText"
+                               ValueChanged="@OnSearchChanged"
+                               class="w-full sm:w-64" />
+            }
             <RadzenButton Icon="add"
                           Text="@L["New {0}", _typeName]"
                           ButtonStyle="ButtonStyle.Primary"
@@ -24,7 +27,13 @@
         </div>
     </div>
 
-    <RadzenDataGrid @ref="_grid"
+    @if (_isHierarchical)
+    {
+        <ContentHierarchyManager Alias="@Alias" Title="@_typeName" />
+    }
+    else
+    {
+        <RadzenDataGrid @ref="_grid"
                     Data="@_items"
                     TItem="ContentItemSummary"
                     Count="@_count"
@@ -53,9 +62,18 @@
             </RadzenDataGridColumn>
             <RadzenDataGridColumn TItem="ContentItemSummary" Property="Slug" Title="@L["URL"]" Width="220px">
                 <Template Context="item">
-                    @if (_allowPublicUrl)
+                    @if (CanOpenPublishedPage(item))
                     {
-                        <code class="text-xs" style="color: var(--pe-text-muted);">/content/@Alias/@item.Slug</code>
+                        <a href="@BuildPublicContentUrl(item.Slug)"
+                           target="_blank"
+                           rel="noopener noreferrer"
+                           @onclick:stopPropagation="true">
+                            <code class="text-xs" style="color: var(--pe-text-muted);">@BuildPublicContentPath(item.Slug)</code>
+                        </a>
+                    }
+                    else if (_allowPublicUrl)
+                    {
+                        <code class="text-xs" style="color: var(--pe-text-muted);">@BuildPublicContentPath(item.Slug)</code>
                     }
                     else
                     {
@@ -102,5 +120,6 @@
                 </Template>
             </RadzenDataGridColumn>
         </Columns>
-    </RadzenDataGrid>
+        </RadzenDataGrid>
+    }
 </div>

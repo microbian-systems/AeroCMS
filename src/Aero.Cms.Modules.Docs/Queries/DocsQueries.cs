@@ -1,18 +1,24 @@
 using System.Linq.Expressions;
 using Aero.Cms.Abstractions.Enums;
-using Marten;
-using Marten.Linq;
+using AeroDB.Sable;
 
 namespace Aero.Cms.Modules.Docs.Queries;
 
 /// <summary>
-/// All published docs for a site, ordered by <see cref="DocsPage.Order"/>.
+/// Defines a compiled query for all published documentation pages in a site.
 /// </summary>
 public sealed class DocsPublishedBySiteIdQuery : ICompiledQuery<DocsPage, IEnumerable<DocsPage>>
 {
-    public required long SiteId { get; set; }
+    /// <summary>
+    /// Gets or sets the site identifier used by the query predicate.
+    /// </summary>
+public required long SiteId { get; set; }
 
-    public Expression<Func<IMartenQueryable<DocsPage>, IEnumerable<DocsPage>>> QueryIs()
+    /// <summary>
+    /// Builds the provider expression that filters published pages and orders them by display order.
+    /// </summary>
+    /// <returns>The query expression executed by the document provider.</returns>
+public Expression<Func<ISableQueryable<DocsPage>, IEnumerable<DocsPage>>> QueryIs()
         => q => q
             .Where(x => x.SiteId == SiteId
                      && x.PublicationState == ContentPublicationState.Published)
@@ -20,15 +26,30 @@ public sealed class DocsPublishedBySiteIdQuery : ICompiledQuery<DocsPage, IEnume
 }
 
 /// <summary>
-/// Paged subset of published docs for a site.
+/// Defines a compiled query for a positional page of published documentation in a site.
 /// </summary>
 public sealed class DocsPublishedBySiteIdPagedQuery : ICompiledQuery<DocsPage, IEnumerable<DocsPage>>
 {
-    public required long SiteId { get; set; }
-    public int Skip { get; set; }
-    public int Take { get; set; } = 10;
+    /// <summary>
+    /// Gets or sets the site identifier used by the query predicate.
+    /// </summary>
+public required long SiteId { get; set; }
 
-    public Expression<Func<IMartenQueryable<DocsPage>, IEnumerable<DocsPage>>> QueryIs()
+    /// <summary>
+    /// Gets or sets the number of ordered records to omit.
+    /// </summary>
+public int Skip { get; set; }
+
+    /// <summary>
+    /// Gets or sets the maximum number of records to return.
+    /// </summary>
+public int Take { get; set; } = 10;
+
+    /// <summary>
+    /// Builds the provider expression that filters, orders, skips, and takes records.
+    /// </summary>
+    /// <returns>The query expression executed by the document provider.</returns>
+public Expression<Func<ISableQueryable<DocsPage>, IEnumerable<DocsPage>>> QueryIs()
         => q => q
             .Where(x => x.SiteId == SiteId
                      && x.PublicationState == ContentPublicationState.Published)
@@ -38,13 +59,20 @@ public sealed class DocsPublishedBySiteIdPagedQuery : ICompiledQuery<DocsPage, I
 }
 
 /// <summary>
-/// Total count of published docs for a site.
+/// Defines a compiled query that counts published documentation pages in a site.
 /// </summary>
 public sealed class DocsPublishedCountBySiteIdQuery : ICompiledQuery<DocsPage, long>
 {
-    public required long SiteId { get; set; }
+    /// <summary>
+    /// Gets or sets the site identifier used by the query predicate.
+    /// </summary>
+public required long SiteId { get; set; }
 
-    public Expression<Func<IMartenQueryable<DocsPage>, long>> QueryIs()
+    /// <summary>
+    /// Builds the provider count expression.
+    /// </summary>
+    /// <returns>The query expression executed by the document provider.</returns>
+public Expression<Func<ISableQueryable<DocsPage>, long>> QueryIs()
         => q => q
             .Where(x => x.SiteId == SiteId
                      && x.PublicationState == ContentPublicationState.Published)
@@ -52,14 +80,26 @@ public sealed class DocsPublishedCountBySiteIdQuery : ICompiledQuery<DocsPage, l
 }
 
 /// <summary>
-/// Single published doc by site and slug.
+/// Defines a compiled query for the first published page matching a site and exact slug.
 /// </summary>
 public sealed class DocsPublishedBySlugQuery : ICompiledQuery<DocsPage, DocsPage?>
 {
-    public required long SiteId { get; set; }
-    public required string Slug { get; set; }
+    /// <summary>
+    /// Gets or sets the site identifier used by the query predicate.
+    /// </summary>
+public required long SiteId { get; set; }
 
-    public Expression<Func<IMartenQueryable<DocsPage>, DocsPage?>> QueryIs()
+    /// <summary>
+    /// Gets or sets the exact stored slug to match.
+    /// </summary>
+public required string Slug { get; set; }
+
+    /// <summary>
+    /// Builds the provider expression that returns the first matching published page.
+    /// </summary>
+    /// <returns>The query expression executed by the document provider.</returns>
+    /// <remarks>The query does not filter by culture.</remarks>
+public Expression<Func<ISableQueryable<DocsPage>, DocsPage?>> QueryIs()
         => q => q.FirstOrDefault(x =>
             x.SiteId == SiteId
             && x.Slug == Slug

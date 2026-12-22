@@ -11,6 +11,19 @@ using Microsoft.Extensions.Logging;
 
 namespace Aero.Cms.Modules.Ai.Services;
 
+/// <summary>
+/// Validates CMS fields, invokes the selected chat provider, and maps structured translations back to input keys.
+/// </summary>
+/// <param name="settingsProvider">Resolves the selected provider's runtime settings and credential.</param>
+/// <param name="chatClientFactory">Creates a provider-specific chat client.</param>
+/// <param name="promptBuilder">Serializes cultures and fields into the user message.</param>
+/// <param name="validator">Validates request shape and size before provider access.</param>
+/// <param name="log">Records configuration, parsing, truncation, and invocation failures.</param>
+/// <remarks>
+/// Source fields are placed in a user-role prompt and can be sent to an external provider. Source text is
+/// not treated as sanitized or trusted. The current implementation performs a single buffered
+/// <c>GetResponseAsync</c> call even when runtime settings request streaming and does not persist usage telemetry.
+/// </remarks>
 public sealed class AiContentTranslationService(
     IAiSettingsProvider settingsProvider,
     IAiChatClientFactory chatClientFactory,
@@ -29,7 +42,23 @@ public sealed class AiContentTranslationService(
         Return only structured JSON matching the requested schema.
         """;
 
-    public async Task<Result<TranslateDocumentResponse>> TranslateAsync(
+    /// <summary>
+    /// Validates and submits document fields to an AI provider for translation.
+    /// </summary>
+    /// <param name="request">The source and target cultures, fields, and optional provider selection.</param>
+    /// <param name="cancellationToken">A token that requests cancellation of validation, settings lookup, and provider access.</param>
+    /// <returns>
+    /// A successful response keyed by the original field identifiers, or a failure describing validation,
+    /// configuration, provider-client creation, timeout, empty output, truncation, parsing, or invocation failure.
+    /// </returns>
+    /// <remarks>
+    /// The operation applies a linked timeout clamped to 1–300 seconds. Both caller cancellation and
+    /// timeout cancellation observed during the provider call are returned as an AI timeout failure.
+    /// If settings resolution fails, only the provider configuration error is logged. Missing output
+    /// fields retain their source text and add a warning.
+    /// Returned values remain provider-generated and are not independently verified by this service.
+    /// </remarks>
+public async Task<Result<TranslateDocumentResponse>> TranslateAsync(
         TranslateDocumentRequest request,
         CancellationToken cancellationToken = default)
     {
@@ -43,7 +72,6 @@ public sealed class AiContentTranslationService(
         if (settingsResult is Result<AiRuntimeSettings>.Failure settingsFailure)
         {
             log.LogError("AI settings error while translating document: {Error}", settingsFailure.Error);
-            log.LogDebug("Translation request: {Request}", request.ToJson());
             return settingsFailure.Error;
         }
 
@@ -131,6 +159,7 @@ public sealed class AiContentTranslationService(
             return new TranslateDocumentResponse(
                 translated,
                 warnings,
+                settings.ProviderId,
                 settings.DisplayName,
                 settings.Model ?? string.Empty);
         }

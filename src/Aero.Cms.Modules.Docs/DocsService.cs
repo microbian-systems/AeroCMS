@@ -1,4 +1,3 @@
-using Aero.Cms.Abstractions.Blocks;
 using Aero.Cms.Abstractions.Enums;
 using Aero.Cms.Abstractions.Events;
 using Aero.Cms.Abstractions.Models;
@@ -14,15 +13,18 @@ using static Aero.Core.Railway.Prelude;
 namespace Aero.Cms.Modules.Docs;
 
 /// <summary>
-/// Content service for docs — mirrors <see cref="Aero.Cms.Modules.Pages.MartenPageContentService"/>.
-/// Constructed per operation by <see cref="Grains.AeroDocsGrain"/> with
-/// an explicit <see cref="IDocumentSession"/> and <see cref="ISiteContext"/>.
-/// Also usable as a scoped service for Razor pages within the HTTP request scope.
+/// Implements site-scoped documentation reads, writes, translations, and publication transitions.
 /// </summary>
+/// <remarks>
+/// Reads can use an optional FusionCache instance and all cache keys include the current site.
+/// Mutations commit the document session before publishing Wolverine notifications, so notification
+/// failures can be returned after the persisted state has changed. This service does not perform
+/// user authorization; callers must establish a trustworthy <see cref="ISiteContext"/> and actor.
+/// Most methods catch cancellation together with other exceptions and return a database failure.
+/// </remarks>
 public sealed class DocsContentService : IDocsService
 {
     private readonly IDocumentSession _session;
-    private readonly IBlockService _blockService;
     private readonly IMessageBus _bus;
     private readonly ISiteContext _siteContext;
     private readonly ILogger<DocsContentService> _logger;
@@ -30,9 +32,17 @@ public sealed class DocsContentService : IDocsService
     private readonly IFusionCache? _cache;
     private const string DocsCacheTag = "docs-index";
 
-    public DocsContentService(
+    /// <summary>
+    /// Initializes a new instance of the <see cref="DocsContentService"/> class.
+    /// </summary>
+    /// <param name="session">The operation-scoped document session.</param>
+    /// <param name="bus">The message bus used after successful mutations.</param>
+    /// <param name="siteContext">The site boundary applied to service operations.</param>
+    /// <param name="logger">The diagnostic logger.</param>
+    /// <param name="actor">The audit actor, or <see langword="null"/> to use <c>system</c>.</param>
+    /// <param name="cache">The optional site-keyed read cache.</param>
+public DocsContentService(
         IDocumentSession session,
-        IBlockService blockService,
         IMessageBus bus,
         ISiteContext siteContext,
         ILogger<DocsContentService> logger,
@@ -40,7 +50,6 @@ public sealed class DocsContentService : IDocsService
         IFusionCache? cache = null)
     {
         _session = session;
-        _blockService = blockService;
         _bus = bus;
         _siteContext = siteContext;
         _logger = logger;
@@ -50,13 +59,14 @@ public sealed class DocsContentService : IDocsService
 
     // ── CRUD ─────────────────────────────────────────────────────────────
 
-    public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetAllAsync(CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetAllAsync(CancellationToken ct = default)
     {
         try
         {
             var cacheKey = BuildCacheKey("all");
             var cached = await TryGetCacheAsync<DocsPageCollectionCacheEntry>(cacheKey, ct);
-            if (cached is not null)
+            if (cached is not null && cached.Items.All(x => x.SiteId == _siteContext.SiteId))
                 return Ok<IReadOnlyList<DocsPage>, AeroError>(cached.Items);
 
             var docs = await _session.Query<DocsPage>()
@@ -76,17 +86,19 @@ public sealed class DocsContentService : IDocsService
 
     // ─────────── Published (compiled queries) ───────────────────────────
 
-    public Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetPublishedAsync(CancellationToken ct = default)
+/// <inheritdoc />
+public Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetPublishedAsync(CancellationToken ct = default)
         => GetPublishedAsync(null, ct);
 
-    public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetPublishedAsync(string? culture, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetPublishedAsync(string? culture, CancellationToken ct = default)
     {
         try
         {
             var currentCulture = GetCurrentCulture(culture);
             var cacheKey = BuildCacheKey($"published:{currentCulture}");
             var cached = await TryGetCacheAsync<DocsPageCollectionCacheEntry>(cacheKey, ct);
-            if (cached is not null)
+            if (cached is not null && cached.Items.All(x => x.SiteId == _siteContext.SiteId && x.PublicationState == ContentPublicationState.Published && x.Culture == currentCulture))
                 return Ok<IReadOnlyList<DocsPage>, AeroError>(cached.Items);
 
             var docs = await _session.Query<DocsPage>()
@@ -107,13 +119,14 @@ public sealed class DocsContentService : IDocsService
         }
     }
 
-    public async Task<Result<(IReadOnlyList<DocsPage> Items, long TotalCount), AeroError>> GetPagedAsync(int skip, int take, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<(IReadOnlyList<DocsPage> Items, long TotalCount), AeroError>> GetPagedAsync(int skip, int take, CancellationToken ct = default)
     {
         try
         {
             var cacheKey = BuildCacheKey($"paged:{skip}:{take}");
             var cached = await TryGetCacheAsync<DocsPagePagedCacheEntry>(cacheKey, ct);
-            if (cached is not null)
+            if (cached is not null && cached.Items.All(x => x.SiteId == _siteContext.SiteId))
                 return Ok<(IReadOnlyList<DocsPage> Items, long TotalCount), AeroError>((cached.Items, cached.TotalCount));
 
             var siteId = _siteContext.SiteId;
@@ -135,13 +148,14 @@ public sealed class DocsContentService : IDocsService
 
     // ── Slug lookup ─────────────────────────────────────────────────────
 
-    public async Task<Result<DocsPage?, AeroError>> GetBySlugAsync(string slug, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<DocsPage?, AeroError>> GetBySlugAsync(string slug, CancellationToken ct = default)
     {
         try
         {
             var cacheKey = BuildCacheKey($"slug:{NormalizeCachePart(slug)}");
             var cached = await TryGetCacheAsync<DocsPage>(cacheKey, ct);
-            if (cached is not null)
+            if (cached is not null && cached.SiteId == _siteContext.SiteId)
                 return Ok<DocsPage?, AeroError>(cached);
 
             var doc = await _session.Query<DocsPage>()
@@ -159,17 +173,19 @@ public sealed class DocsContentService : IDocsService
         }
     }
 
-    public Task<Result<DocsPage?, AeroError>> GetPublishedBySlugAsync(string slug, CancellationToken ct = default)
+/// <inheritdoc />
+public Task<Result<DocsPage?, AeroError>> GetPublishedBySlugAsync(string slug, CancellationToken ct = default)
         => GetPublishedBySlugAsync(slug, null, ct);
 
-    public async Task<Result<DocsPage?, AeroError>> GetPublishedBySlugAsync(string slug, string? culture, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<DocsPage?, AeroError>> GetPublishedBySlugAsync(string slug, string? culture, CancellationToken ct = default)
     {
         try
         {
             var currentCulture = GetCurrentCulture(culture);
             var cacheKey = BuildCacheKey($"slug-pub:{currentCulture}:{NormalizeCachePart(slug)}");
             var cached = await TryGetCacheAsync<DocsPage>(cacheKey, ct);
-            if (cached is not null)
+            if (cached is not null && cached.SiteId == _siteContext.SiteId && cached.PublicationState == ContentPublicationState.Published)
                 return Ok<DocsPage?, AeroError>(cached);
 
             var doc = await FindPublishedBySlugAndCultureAsync(slug, currentCulture, ct);
@@ -192,13 +208,14 @@ public sealed class DocsContentService : IDocsService
         }
     }
 
-    public async Task<Result<DocsPage?, AeroError>> GetByIdAsync(long id, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<DocsPage?, AeroError>> GetByIdAsync(long id, CancellationToken ct = default)
     {
         try
         {
             var cacheKey = BuildCacheKey($"id:{id}");
             var cached = await TryGetCacheAsync<DocsPage>(cacheKey, ct);
-            if (cached is not null)
+            if (cached is not null && cached.SiteId == _siteContext.SiteId)
                 return Ok<DocsPage?, AeroError>(cached);
 
             var doc = await _session.LoadAsync<DocsPage>(id, ct);
@@ -215,19 +232,29 @@ public sealed class DocsContentService : IDocsService
         }
     }
 
-    /// <summary>
-    /// Save (create or update) a docs page. Handles slug reservation, timestamp
-    /// stamping, and Wolverine event publishing for cache eviction.
-    /// </summary>
+    /// <inheritdoc />
     public async Task<Result<DocsPage, AeroError>> SaveAsync(DocsPage page, CancellationToken ct = default)
     {
         try
         {
-            var existing = await _session.LoadAsync<DocsPage>(page.Id, ct);
+            if (page.SiteId != 0 && page.SiteId != _siteContext.SiteId)
+                return Fail<DocsPage, AeroError>(AeroError.NotFoundError($"Doc with id '{page.Id}' not found or access denied"));
+
+            var existing = page.Id == 0 ? null : await _session.LoadAsync<DocsPage>(page.Id, ct);
+            if (existing is not null && existing.SiteId != _siteContext.SiteId)
+                return Fail<DocsPage, AeroError>(AeroError.NotFoundError($"Doc with id '{page.Id}' not found or access denied"));
+
+            if (page.Id == 0)
+                page.Id = Snowflake.NewId();
+            if (page.ParentId is { } parentId && !await BelongsToCurrentSiteAsync(parentId, ct))
+                return Fail<DocsPage, AeroError>(AeroError.NotFoundError("Parent doc not found or access denied"));
+            if (page.TranslationGroupId is { } groupId && !await TranslationGroupBelongsToCurrentSiteAsync(groupId, ct))
+                return Fail<DocsPage, AeroError>(AeroError.NotFoundError("Translation group not found or access denied"));
+
             var oldSlug = existing?.Slug;
             page.SiteId = _siteContext.SiteId;
             page.Culture = NormalizeCulture(page.Culture);
-            page.TranslationGroupId ??= page.Id == 0 ? null : page.Id;
+            page.TranslationGroupId = existing?.TranslationGroupId ?? page.TranslationGroupId ?? page.Id;
 
             var now = DateTimeOffset.UtcNow;
             page.ModifiedOn = now;
@@ -254,13 +281,23 @@ public sealed class DocsContentService : IDocsService
         }
     }
 
-    public async Task<Result<bool, AeroError>> DeleteAsync(long id, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<bool, AeroError>> DeleteAsync(long id, CancellationToken ct = default)
     {
         try
         {
             var page = await _session.LoadAsync<DocsPage>(id, ct);
             if (page is null || page.SiteId != _siteContext.SiteId)
                 return Fail<bool, AeroError>(AeroError.NotFoundError($"Doc with id '{id}' not found or access denied"));
+
+            var child = await _session.Query<DocsPage>()
+                .FirstOrDefaultAsync(
+                    candidate => candidate.SiteId == _siteContext.SiteId
+                        && candidate.ParentId == id,
+                    ct);
+            if (child is not null)
+                return Fail<bool, AeroError>(
+                    AeroError.ValidationError(["A documentation section with child sections cannot be deleted."]));
 
             var slug = page.Slug;
             _session.Delete<DocsPage>(id);
@@ -281,14 +318,16 @@ public sealed class DocsContentService : IDocsService
 
     // ── Batch load ─────────────────────────────────────────────────────────
 
-    public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetByIdsAsync(long[] ids, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetByIdsAsync(long[] ids, CancellationToken ct = default)
     {
         try
         {
-            var docs = await _session.Query<DocsPage>()
-                .Where(x => ids.Contains(x.Id))
+            var siteDocs = await _session.Query<DocsPage>()
+                .Where(x => x.SiteId == _siteContext.SiteId)
                 .ToListAsync(ct);
-            return Ok<IReadOnlyList<DocsPage>, AeroError>(docs);
+            var requested = ids.ToHashSet();
+            return Ok<IReadOnlyList<DocsPage>, AeroError>(siteDocs.Where(x => requested.Contains(x.Id)).ToList());
         }
         catch (Exception ex)
         {
@@ -297,7 +336,8 @@ public sealed class DocsContentService : IDocsService
         }
     }
 
-    public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> ListCultureVariantsAsync(long id, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> ListCultureVariantsAsync(long id, CancellationToken ct = default)
     {
         try
         {
@@ -320,7 +360,8 @@ public sealed class DocsContentService : IDocsService
         }
     }
 
-    public async Task<Result<DocsPage, AeroError>> ForkToCultureAsync(long id, string targetCulture, string slug, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<DocsPage, AeroError>> ForkToCultureAsync(long id, string targetCulture, string slug, CancellationToken ct = default)
     {
         try
         {
@@ -340,7 +381,10 @@ public sealed class DocsContentService : IDocsService
             if (existing is not null)
                 return Fail<DocsPage, AeroError>(AeroError.ValidationError([$"A {culture} translation already exists."]));
 
-            var parentId = await ResolveTranslatedParentIdAsync(source.ParentId, culture, ct);
+            var parentResult = await ResolveTranslatedParentIdAsync(source.ParentId, culture, ct);
+            if (parentResult is Result<long?, AeroError>.Failure parentFailure)
+                return Fail<DocsPage, AeroError>(parentFailure.Error);
+            var parentId = ((Result<long?, AeroError>.Ok)parentResult).Value;
             var now = DateTimeOffset.UtcNow;
             var fork = new DocsPage
             {
@@ -354,6 +398,8 @@ public sealed class DocsContentService : IDocsService
                 MarkdownContent = source.MarkdownContent,
                 SeoTitle = source.SeoTitle,
                 SeoDescription = source.SeoDescription,
+                IncludeInSearch = source.IncludeInSearch,
+                IncludeInPublicAi = source.IncludeInPublicAi,
                 PublicationState = ContentPublicationState.Draft,
                 PublishedOn = null,
                 PublishedVersion = 0,
@@ -361,8 +407,6 @@ public sealed class DocsContentService : IDocsService
                 HeaderImageUrl = source.HeaderImageUrl,
                 ParentId = parentId,
                 Order = source.Order,
-                LayoutRegions = source.LayoutRegions,
-                BlockSchemaVersion = source.BlockSchemaVersion,
                 CreatedOn = now,
                 ModifiedOn = now,
                 ModifiedBy = _actor ?? "system"
@@ -383,7 +427,8 @@ public sealed class DocsContentService : IDocsService
 
     // ── Request-based CRUD (thin mapping, delegates to SaveAsync) ──────────
 
-    public async Task<Result<DocsPage, AeroError>> CreateAsync(CreateDocRequest request, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<DocsPage, AeroError>> CreateAsync(CreateDocRequest request, CancellationToken ct = default)
     {
         try
         {
@@ -396,6 +441,8 @@ public sealed class DocsContentService : IDocsService
                 Summary = request.Summary,
                 SeoTitle = request.SeoTitle,
                 SeoDescription = request.SeoDescription,
+                IncludeInSearch = request.IncludeInSearch,
+                IncludeInPublicAi = request.IncludeInPublicAi,
                 MarkdownContent = request.Markdown ?? request.Content,
                 PublicationState = request.PublicationState
             };
@@ -413,7 +460,8 @@ public sealed class DocsContentService : IDocsService
         }
     }
 
-    public async Task<Result<DocsPage, AeroError>> UpdateAsync(long id, UpdateDocRequest request, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<DocsPage, AeroError>> UpdateAsync(long id, UpdateDocRequest request, CancellationToken ct = default)
     {
         try
         {
@@ -426,6 +474,8 @@ public sealed class DocsContentService : IDocsService
             doc.Summary = request.Summary;
             doc.SeoTitle = request.SeoTitle;
             doc.SeoDescription = request.SeoDescription;
+            doc.IncludeInSearch = request.IncludeInSearch;
+            doc.IncludeInPublicAi = request.IncludeInPublicAi;
             doc.MarkdownContent = request.Markdown ?? request.Content;
             doc.PublicationState = request.PublicationState;
 
@@ -440,17 +490,19 @@ public sealed class DocsContentService : IDocsService
 
     // ── Tree ──────────────────────────────────────────────────────────────
 
-    public Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetChildrenAsync(long parentId, CancellationToken ct = default)
+/// <inheritdoc />
+public Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetChildrenAsync(long parentId, CancellationToken ct = default)
         => GetChildrenAsync(parentId, null, ct);
 
-    public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetChildrenAsync(long parentId, string? culture, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetChildrenAsync(long parentId, string? culture, CancellationToken ct = default)
     {
         try
         {
             var currentCulture = GetCurrentCulture(culture);
             var cacheKey = BuildCacheKey($"children:{currentCulture}:{parentId}");
             var cached = await TryGetCacheAsync<DocsPageCollectionCacheEntry>(cacheKey, ct);
-            if (cached is not null)
+            if (cached is not null && cached.Items.All(x => x.SiteId == _siteContext.SiteId))
                 return Ok<IReadOnlyList<DocsPage>, AeroError>(cached.Items);
 
             var children = await _session.Query<DocsPage>()
@@ -470,16 +522,14 @@ public sealed class DocsContentService : IDocsService
         }
     }
 
-    /// <summary>
-    /// Gets top-level spaces — children of the virtual root doc (Slug == "docs", ParentId == null).
-    /// </summary>
+    /// <inheritdoc />
     public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetTopLevelCategoriesAsync(CancellationToken ct = default)
     {
         try
         {
             var cacheKey = BuildCacheKey("top-level-categories");
             var cached = await TryGetCacheAsync<DocsPageCollectionCacheEntry>(cacheKey, ct);
-            if (cached is not null)
+            if (cached is not null && cached.Items.All(x => x.SiteId == _siteContext.SiteId))
                 return Ok<IReadOnlyList<DocsPage>, AeroError>(cached.Items);
 
             var rootDoc = await _session.Query<DocsPage>()
@@ -506,9 +556,17 @@ public sealed class DocsContentService : IDocsService
     // ── Publish workflow ───────────────────────────────────────────────────
 
     /// <summary>
-    /// Publishes a docs page — sets <see cref="ContentPublicationState.Published"/>
-    /// and bumps <see cref="DocsPage.PublishedVersion"/>.
+    /// Publishes a page in the current site and increments its published version.
     /// </summary>
+    /// <param name="id">The page identifier.</param>
+    /// <param name="ct">The token used through persistence.</param>
+    /// <returns>
+    /// The persisted page, or a not-found, database, or post-commit event-publication failure.
+    /// </returns>
+    /// <remarks>
+    /// The publication timestamp is replaced with the current UTC time. Unlike most service
+    /// methods, exceptions raised before delegation to <see cref="SaveAsync"/> are not translated.
+    /// </remarks>
     public async Task<Result<DocsPage, AeroError>> PublishAsync(long id, CancellationToken ct = default)
     {
         var page = await _session.LoadAsync<DocsPage>(id, ct);
@@ -523,8 +581,17 @@ public sealed class DocsContentService : IDocsService
     }
 
     /// <summary>
-    /// Unpublishes a docs page — sets <see cref="ContentPublicationState.Draft"/>.
+    /// Returns a page in the current site to draft state.
     /// </summary>
+    /// <param name="id">The page identifier.</param>
+    /// <param name="ct">The token used through persistence.</param>
+    /// <returns>
+    /// The persisted page, or a not-found, database, or post-commit event-publication failure.
+    /// </returns>
+    /// <remarks>
+    /// The publication timestamp is cleared but the published version is retained. Unlike most
+    /// service methods, exceptions raised before delegation to <see cref="SaveAsync"/> are not translated.
+    /// </remarks>
     public async Task<Result<DocsPage, AeroError>> UnpublishAsync(long id, CancellationToken ct = default)
     {
         var page = await _session.LoadAsync<DocsPage>(id, ct);
@@ -539,24 +606,28 @@ public sealed class DocsContentService : IDocsService
 
     // ── ViewModel Save ──────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Save from a <see cref="DocViewModel"/> — loads the existing entity
-    /// (if found) and applies ViewModel fields before delegating to
-    /// <see cref="SaveAsync"/>.
-    /// </summary>
+    /// <inheritdoc />
     public async Task<Result<DocsPage, AeroError>> SaveFromViewModelAsync(DocViewModel vm, CancellationToken ct = default)
     {
         try
         {
-            var existing = await _session.LoadAsync<DocsPage>(vm.Id, ct);
+            var existing = vm.Id == 0 ? null : await _session.LoadAsync<DocsPage>(vm.Id, ct);
+            if (vm.Id != 0 && existing is null)
+                return Fail<DocsPage, AeroError>(AeroError.NotFoundError($"Doc with id '{vm.Id}' not found or access denied"));
+            if (existing is not null && existing.SiteId != _siteContext.SiteId)
+                return Fail<DocsPage, AeroError>(AeroError.NotFoundError($"Doc with id '{vm.Id}' not found or access denied"));
             var isNew = existing is null;
+
+            // Validate every submitted relationship before mutating a tracked existing record.
+            if (vm.ParentId is { } parentId && !await BelongsToCurrentSiteAsync(parentId, ct))
+                return Fail<DocsPage, AeroError>(AeroError.NotFoundError("Parent doc not found or access denied"));
 
             var doc = isNew
                 ? new DocsPage { Id = Snowflake.NewId() }
                 : existing!;
 
-            doc.SiteId = vm.SiteId;
-            doc.TranslationGroupId = vm.TranslationGroupId ?? (isNew ? null : doc.TranslationGroupId);
+            doc.SiteId = _siteContext.SiteId;
+            doc.TranslationGroupId = isNew ? doc.Id : doc.TranslationGroupId;
             doc.Culture = NormalizeCulture(vm.Culture);
             doc.Title = vm.Title ?? string.Empty;
             doc.Slug = vm.Slug ?? string.Empty;
@@ -564,14 +635,14 @@ public sealed class DocsContentService : IDocsService
             doc.MarkdownContent = vm.MarkdownContent;
             doc.SeoTitle = vm.SeoTitle;
             doc.SeoDescription = vm.SeoDescription;
-            doc.PublicationState = vm.PublicationState;
-            doc.PublishedOn = vm.PublishedOn;
+            doc.IncludeInSearch = vm.IncludeInSearch;
+            doc.IncludeInPublicAi = vm.IncludeInPublicAi;
+            doc.PublicationState = isNew ? ContentPublicationState.Draft : vm.PublicationState;
+            doc.PublishedOn = isNew ? null : vm.PublishedOn;
             doc.ShowHeaderNavigation = vm.ShowHeaderNavigation;
             doc.HeaderImageUrl = vm.HeaderImageUrl;
             doc.ParentId = vm.ParentId;
             doc.Order = vm.Order;
-            doc.BlockSchemaVersion = vm.BlockSchemaVersion;
-
             return await SaveAsync(doc, ct);
         }
         catch (Exception ex)
@@ -583,6 +654,13 @@ public sealed class DocsContentService : IDocsService
 
     // ── Validation ─────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Applies the create path's current minimal title and slug checks.
+    /// </summary>
+    /// <remarks>
+    /// The cancellation token is currently unused apart from an already-completed task; a
+    /// dedicated page validator remains deferred by the preserved TODO.
+    /// </remarks>
     private async Task<Result<bool, AeroError>> ValidateAsync(DocsPage page, CancellationToken ct = default)
     {
         await Task.CompletedTask; // TODO: replace with DocsPageValidator when implemented
@@ -598,6 +676,9 @@ public sealed class DocsContentService : IDocsService
 
     // ── Mapping ────────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Copies persisted and audit fields into the event-facing view model.
+    /// </summary>
     private static DocViewModel MapToViewModel(DocsPage page) => new()
     {
         Id = page.Id,
@@ -610,6 +691,8 @@ public sealed class DocsContentService : IDocsService
         MarkdownContent = page.MarkdownContent,
         SeoTitle = page.SeoTitle,
         SeoDescription = page.SeoDescription,
+        IncludeInSearch = page.IncludeInSearch,
+        IncludeInPublicAi = page.IncludeInPublicAi,
         PublicationState = page.PublicationState,
         PublishedOn = page.PublishedOn,
         ShowHeaderNavigation = page.ShowHeaderNavigation,
@@ -617,7 +700,6 @@ public sealed class DocsContentService : IDocsService
         ParentId = page.ParentId,
         Order = page.Order,
         PublishedVersion = page.PublishedVersion,
-        BlockSchemaVersion = page.BlockSchemaVersion,
         CreatedOn = page.CreatedOn,
         ModifiedOn = page.ModifiedOn,
         CreatedBy = page.CreatedBy,
@@ -626,9 +708,15 @@ public sealed class DocsContentService : IDocsService
 
     // ── Cache helpers ──────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Prefixes a cache suffix with the current site identifier.
+    /// </summary>
     private string BuildCacheKey(string suffix)
         => $"cms:docs:{_siteContext.SiteId}:{suffix}";
 
+    /// <summary>
+    /// Finds an exact published site/culture/slug tuple without fallback.
+    /// </summary>
     private async Task<DocsPage?> FindPublishedBySlugAndCultureAsync(string slug, string culture, CancellationToken ct)
         => await _session.Query<DocsPage>()
             .FirstOrDefaultAsync(x =>
@@ -638,20 +726,30 @@ public sealed class DocsContentService : IDocsService
                 && x.PublicationState == ContentPublicationState.Published,
                 ct);
 
+    /// <summary>
+    /// Loads the current site's default culture, normalizing absent values to <c>en-US</c>.
+    /// </summary>
     private async Task<string> GetSiteDefaultCultureAsync(CancellationToken ct)
     {
         var site = await _session.LoadAsync<SitesModel>(_siteContext.SiteId, ct);
         return NormalizeCulture(site?.DefaultCulture);
     }
 
-    private async Task<long?> ResolveTranslatedParentIdAsync(long? sourceParentId, string culture, CancellationToken ct)
+    /// <summary>
+    /// Chooses the target-culture variant of a source parent when one exists.
+    /// </summary>
+    /// <remarks>
+    /// A missing parent or translated parent leaves the original parent identifier in place.
+    /// The initial parent load is identifier-only; the subsequent translation lookup is site-scoped.
+    /// </remarks>
+    private async Task<Result<long?, AeroError>> ResolveTranslatedParentIdAsync(long? sourceParentId, string culture, CancellationToken ct)
     {
         if (sourceParentId is not { } parentId)
-            return null;
+            return Ok<long?, AeroError>(null);
 
         var parent = await _session.LoadAsync<DocsPage>(parentId, ct);
-        if (parent is null)
-            return sourceParentId;
+        if (parent is null || parent.SiteId != _siteContext.SiteId)
+            return Fail<long?, AeroError>(AeroError.NotFoundError("Source parent not found or access denied"));
 
         var parentSetId = parent.TranslationGroupId ?? parent.Id;
         var translatedParent = await _session.Query<DocsPage>()
@@ -661,9 +759,24 @@ public sealed class DocsContentService : IDocsService
                 && doc.Culture == culture,
                 ct);
 
-        return translatedParent?.Id ?? sourceParentId;
+        return Ok<long?, AeroError>(translatedParent?.Id ?? parent.Id);
     }
 
+    private async Task<bool> BelongsToCurrentSiteAsync(long id, CancellationToken ct)
+    {
+        var page = await _session.LoadAsync<DocsPage>(id, ct);
+        return page is not null && page.SiteId == _siteContext.SiteId;
+    }
+
+    private async Task<bool> TranslationGroupBelongsToCurrentSiteAsync(long translationGroupId, CancellationToken ct)
+        => await _session.Query<DocsPage>()
+            .FirstOrDefaultAsync(x => x.SiteId == _siteContext.SiteId && (x.TranslationGroupId == translationGroupId || x.Id == translationGroupId), ct)
+            is not null;
+
+    /// <summary>
+    /// Canonicalizes a .NET culture name and substitutes <c>en-US</c> for blank input.
+    /// </summary>
+    /// <exception cref="CultureNotFoundException">The supplied non-blank culture name is invalid.</exception>
     private static string NormalizeCulture(string? culture)
     {
         if (string.IsNullOrWhiteSpace(culture))
@@ -672,9 +785,15 @@ public sealed class DocsContentService : IDocsService
         return CultureInfo.GetCultureInfo(culture.Trim()).Name;
     }
 
+    /// <summary>
+    /// Normalizes an explicit culture or the process's current UI culture.
+    /// </summary>
     private static string GetCurrentCulture(string? culture = null)
         => NormalizeCulture(culture ?? CultureInfo.CurrentUICulture.Name);
 
+    /// <summary>
+    /// Reads an optional FusionCache entry, treating a disabled or absent entry as a miss.
+    /// </summary>
     private async Task<T?> TryGetCacheAsync<T>(string key, CancellationToken ct) where T : class
     {
         if (_cache is null) return null;
@@ -682,14 +801,27 @@ public sealed class DocsContentService : IDocsService
         return cached.HasValue ? cached.Value : null;
     }
 
+    /// <summary>
+    /// Stores an optional FusionCache entry under the module-wide invalidation tag.
+    /// </summary>
     private Task SetCacheAsync<T>(string key, T value, CancellationToken ct) where T : class
         => _cache is null
             ? Task.CompletedTask
             : _cache.SetAsync(key, value, tags: [DocsCacheTag], token: ct).AsTask();
 
+    /// <summary>
+    /// Trims, de-slashes, and lowercases a cache-key component, using an underscore for blank input.
+    /// </summary>
     private static string NormalizeCachePart(string? value)
         => string.IsNullOrWhiteSpace(value) ? "_" : value.Trim().Trim('/').ToLowerInvariant();
 
+    /// <summary>
+    /// Wraps cached collections so an empty result remains distinguishable from a cache miss.
+    /// </summary>
     private sealed record DocsPageCollectionCacheEntry(List<DocsPage> Items);
+
+    /// <summary>
+    /// Wraps a cached page and its unpaged total count.
+    /// </summary>
     private sealed record DocsPagePagedCacheEntry(List<DocsPage> Items, long TotalCount);
 }

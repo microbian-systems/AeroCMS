@@ -1,5 +1,6 @@
 using Aero.Cms.Abstractions.Http.Clients;
 using Aero.Core.Http;
+using Aero.Cms.Abstractions.Enums;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
@@ -7,54 +8,73 @@ using Microsoft.AspNetCore.Routing;
 namespace Aero.Cms.Modules.Pages.Areas.Api.v1;
 
 /// <summary>
-/// Admin API for page hierarchy / tree operations.
-/// Registered as extension method on IEndpointRouteBuilder.
+/// Maps administrative page hierarchy, navigation, breadcrumb, and route-computation
+/// operations.
 /// </summary>
+/// <remarks>
+/// Read/compute operations require site read permission; hierarchy mutation requires
+/// site update permission.
+/// </remarks>
 public static class PagesTreeApi
 {
-    public static void MapPagesTreeApi(this IEndpointRouteBuilder app)
+    /// <summary>
+    /// Maps tree reads, culture-group children, moves, path computation, and sibling
+    /// order endpoints under the admin page-tree prefix.
+    /// </summary>
+    /// <param name="app">The endpoint route builder to extend.</param>
+public static void MapPagesTreeApi(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup($"/{HttpConstants.ApiPrefix}admin/pages/tree")
             .WithTags("Admin - Pages Tree");
 
         group.MapGet("/", GetTree)
-            .WithName("GetPageTree");
+            .WithName("GetPageTree")
+            .RequireAuthorization("site:read");
 
         group.MapGet("/children", GetChildren)
-            .WithName("GetPageChildren");
+            .WithName("GetPageChildren")
+            .RequireAuthorization("site:read");
 
         group.MapGet("/translation-groups/children", GetTranslationGroupChildren)
-            .WithName("GetPageTranslationGroupChildren");
+            .WithName("GetPageTranslationGroupChildren")
+            .RequireAuthorization("site:read");
 
         group.MapGet("/navigation", GetNavigation)
-            .WithName("GetNavigationTree");
+            .WithName("GetNavigationTree")
+            .RequireAuthorization("site:read");
 
         group.MapGet("/breadcrumb/{id:long}", GetBreadcrumb)
-            .WithName("GetBreadcrumb");
+            .WithName("GetBreadcrumb")
+            .RequireAuthorization("site:read");
 
         group.MapGet("/ancestors/{id:long}", GetAncestors)
-            .WithName("GetAncestors");
+            .WithName("GetAncestors")
+            .RequireAuthorization("site:read");
 
         group.MapPut("/{id:long}/move", MovePage)
-            .WithName("MovePage");
+            .WithName("MovePage")
+            .RequireAuthorization("site:update");
 
         group.MapPost("/compute-path", ComputePath)
-            .WithName("ComputePath");
+            .WithName("ComputePath")
+            .RequireAuthorization("site:read");
 
         group.MapGet("/next-order", GetNextOrder)
-            .WithName("GetNextOrder");
+            .WithName("GetNextOrder")
+            .RequireAuthorization("site:read");
     }
 
     private static async Task<IResult> GetTree(
         [FromServices] IPageTreeService treeService,
         [FromServices] IQuerySession query,
+        [FromServices] ISiteContext siteContext,
         CancellationToken ct)
     {
         var result = await treeService.GetTreeAsync(ct);
         return result switch
         {
             Result<IReadOnlyList<PageDocument>, AeroError>.Ok ok =>
-                Results.Ok(await MapToTreeItemsAsync(query, ok.Value, ct)),
+                Results.Ok(await MapToTreeItemsAsync(query, ok.Value, siteContext.SiteId, ct)),
             _ => ToApiResult(result)
         };
     }
@@ -62,6 +82,7 @@ public static class PagesTreeApi
     private static async Task<IResult> GetChildren(
         [FromServices] IPageTreeService treeService,
         [FromServices] IQuerySession query,
+        [FromServices] ISiteContext siteContext,
         [FromQuery] long? parentId,
         CancellationToken ct)
     {
@@ -69,7 +90,7 @@ public static class PagesTreeApi
         return result switch
         {
             Result<IReadOnlyList<PageDocument>, AeroError>.Ok ok =>
-                Results.Ok(await MapToTreeItemsAsync(query, ok.Value, ct)),
+                Results.Ok(await MapToTreeItemsAsync(query, ok.Value, siteContext.SiteId, ct)),
             _ => ToApiResult(result)
         };
     }
@@ -135,9 +156,15 @@ public static class PagesTreeApi
         [FromRoute] long id,
         [FromQuery] long? newParentId,
         [FromQuery] int? order,
+        [FromQuery] PreviousPathBehavior? previousPathBehavior,
         CancellationToken ct)
     {
-        var result = await treeService.MoveAsync(id, newParentId, order, ct);
+        var result = await treeService.MoveAsync(
+            id,
+            newParentId,
+            order,
+            previousPathBehavior,
+            ct);
         return ToApiResult(result);
     }
 
@@ -192,6 +219,7 @@ public static class PagesTreeApi
     private static async Task<List<object>> MapToTreeItemsAsync(
         IQuerySession query,
         IReadOnlyList<PageDocument> pages,
+        long siteId,
         CancellationToken ct)
     {
         var pageIds = pages.Select(p => p.Id).ToList();
@@ -200,7 +228,8 @@ public static class PagesTreeApi
 
         // Single batch query: find which IDs are parents of non-deleted pages
         var parentIds = await query.Query<PageDocument>()
-            .Where(x => x.ParentId.HasValue
+            .Where(x => x.SiteId == siteId
+                && x.ParentId.HasValue
                 && pageIds.Contains(x.ParentId!.Value)
                 && x.Deleted == false)
             .Select(x => x.ParentId!.Value)

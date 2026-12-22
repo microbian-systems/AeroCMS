@@ -144,7 +144,9 @@ public sealed class DocsHttpClient(HttpClient httpClient, ILogger<DocsHttpClient
 
     /// <inheritdoc />
     public Task<Result<DocsDetail, AeroError>> SaveAsync(DocsDetail page, CancellationToken ct = default)
-        => PostAsync<DocsDetail, DocsDetail>("", page, ct);
+        => page.Id == 0
+            ? PostAsync<DocsDetail, DocsDetail>("", page, ct)
+            : PutAsync<DocsDetail, DocsDetail>($"{page.Id}", page, ct);
 
     /// <inheritdoc />
     public Task<Result<DocsDetail, AeroError>> CreateChildAsync(long spaceId, long parentId, DocsCreateChildRequest request, CancellationToken ct = default)
@@ -205,7 +207,9 @@ public record DocsSummary(
     long PublishedVersion = 0,
     long DraftVersion = 0,
     string Culture = "en-US",
-    long? TranslationGroupId = null);
+    long? TranslationGroupId = null,
+    bool IncludeInSearch = true,
+    bool IncludeInPublicAi = false);
 
 /// <summary>
 /// Request to create a child docs section under a parent in a space.
@@ -249,9 +253,14 @@ public record DocsDetail(
     long PublishedVersion = 0,
     long DraftVersion = 0,
     string Culture = "en-US",
-    long? TranslationGroupId = null)
+    long? TranslationGroupId = null,
+    bool IncludeInSearch = true,
+    bool IncludeInPublicAi = false)
 {
-    public static DocsDetail Create(
+        /// <summary>
+    /// Create method.
+    /// </summary>
+public static DocsDetail Create(
         string title,
         string slug,
         long? parentId,

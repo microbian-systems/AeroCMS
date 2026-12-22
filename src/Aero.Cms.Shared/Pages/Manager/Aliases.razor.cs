@@ -1,4 +1,4 @@
-﻿using Aero.Cms.Abstractions.Models;
+using Aero.Cms.Abstractions.Models;
 using Aero.Cms.Abstractions.Requests;
 using Aero.Cms.Abstractions.Validators;
 using Aero.Core;
@@ -11,9 +11,15 @@ using Radzen.Blazor;
 
 namespace Aero.Cms.Shared.Pages.Manager;
 
+/// <summary>
+/// Represents a class for Aliases.
+/// </summary>
 public partial class Aliases
 {
-    [Inject] public ILogger<Aliases> log { get; set; } = default!;
+        /// <summary>
+    /// Gets or sets the log.
+    /// </summary>
+[Inject] public ILogger<Aliases> log { get; set; } = default!;
     [Inject] private IStringLocalizer<Aero.Cms.Shared.Localization.ManagerResource> L { get; set; } = default!;
 
     private RadzenDataGrid<AliasViewModel>? _grid;
@@ -30,7 +36,7 @@ public partial class Aliases
     /// hydrated from localStorage by ManagerShellLayout). Falls back to the
     /// default site API if state hasn't been hydrated yet.
     ///
-    /// SiteId MUST be passed from client to server on every request (REST is stateless).
+    /// The manager's site selection establishes the selected-site cookie used by server authorization.
     /// </summary>
     private async Task<long?> ResolveSiteIdAsync()
     {
@@ -57,7 +63,7 @@ public partial class Aliases
             var siteId = await ResolveSiteIdAsync();
             if (siteId is null) return;
 
-            var result = await AliasClient.GetAllBySiteAsync(siteId.Value);
+            var result = await AliasClient.GetAllAsync();
             if (result is Result<IReadOnlyList<AliasViewModel>, AeroError>.Ok ok)
             {
                 _count = ok.Value.Count;

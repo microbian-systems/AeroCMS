@@ -8,9 +8,15 @@ using Radzen.Blazor;
 
 namespace Aero.Cms.Shared.Pages.Manager.ContentTypes;
 
+/// <summary>
+/// Represents a class for ContentItemsList.
+/// </summary>
 public partial class ContentItemsList
 {
-    [Parameter] public string Alias { get; set; } = string.Empty;
+        /// <summary>
+    /// Gets or sets the Alias.
+    /// </summary>
+[Parameter] public string Alias { get; set; } = string.Empty;
 
     [Inject] private IContentTypesHttpClient ContentTypesApi { get; set; } = default!;
     [Inject] private IContentItemsHttpClient ContentItemsApi { get; set; } = default!;
@@ -21,30 +27,50 @@ public partial class ContentItemsList
     private RadzenDataGrid<ContentItemSummary>? _grid;
     private IEnumerable<ContentItemSummary> _items = [];
     private int _count;
-    private bool _isLoading = true;
+    private bool _isLoading = false;
+    private bool _hasRequestedInitialItems;
     private string _searchText = string.Empty;
     private string _typeName = "Content";
     private bool _allowPublicUrl;
+    private bool _isHierarchical;
 
-    private string HeaderDescription => _allowPublicUrl
-        ? L["Managing {0} {1} entries with optional public pages.", _count, _typeName.ToLowerInvariant()]
-        : L["Managing {0} {1} entries for embedding in pages and blocks.", _count, _typeName.ToLowerInvariant()];
+    private string HeaderDescription => _isHierarchical
+        ? L["Browse, nest, and reorder {0} entries.", _typeName.ToLowerInvariant()]
+        : _allowPublicUrl
+            ? L["Managing {0} {1} entries with optional public pages.", _count, _typeName.ToLowerInvariant()]
+            : L["Managing {0} {1} entries for embedding in pages and blocks.", _count, _typeName.ToLowerInvariant()];
 
-    protected override async Task OnInitializedAsync()
+        /// <summary>
+    /// OnInitializedAsync method.
+    /// </summary>
+protected override async Task OnInitializedAsync()
     {
         var result = await ContentTypesApi.GetByAliasAsync(Alias);
         if (result is Result<ContentTypeDetail, AeroError>.Ok ok)
         {
             _typeName = ok.Value.Name;
             _allowPublicUrl = ok.Value.AllowPublicUrl;
-            return;
+            _isHierarchical = ok.Value.Structure == Aero.Cms.Abstractions.Content.ContentStructure.Hierarchical;
+        }
+        else
+        {
+            _typeName = Alias;
         }
 
-        _typeName = Alias;
+        if (!_isHierarchical && !_hasRequestedInitialItems)
+        {
+            _hasRequestedInitialItems = true;
+            await LoadData(new LoadDataArgs { Skip = 0, Top = 10 });
+        }
     }
 
     private async Task LoadData(LoadDataArgs args)
     {
+        if (_isLoading)
+        {
+            return;
+        }
+
         _isLoading = true;
         try
         {
@@ -87,6 +113,18 @@ public partial class ContentItemsList
 
     private void OnRowClick(DataGridRowMouseEventArgs<ContentItemSummary> args)
         => EditItem(args.Data.Id);
+
+    private bool CanOpenPublishedPage(ContentItemSummary item)
+        => _allowPublicUrl &&
+           string.Equals(item.PublicationState, "Published", StringComparison.OrdinalIgnoreCase) &&
+           !string.IsNullOrWhiteSpace(Alias) &&
+           !string.IsNullOrWhiteSpace(item.Slug);
+
+    private string BuildPublicContentPath(string slug)
+        => $"/content/{Uri.EscapeDataString(Alias.Trim())}/{Uri.EscapeDataString(slug.Trim())}";
+
+    private string BuildPublicContentUrl(string slug)
+        => new Uri(new Uri(Navigation.BaseUri), BuildPublicContentPath(slug).TrimStart('/')).ToString();
 
     private async Task DeleteItemAsync(long id)
     {

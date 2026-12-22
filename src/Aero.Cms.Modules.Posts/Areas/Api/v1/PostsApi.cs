@@ -1,93 +1,121 @@
 using Aero.Cms.Abstractions.Ai;
 using System.Security.Claims;
-using System.Text.Encodings.Web;
 using Aero.Cms.Abstractions.Actors;
 using Aero.Cms.Abstractions.Audit;
-using Aero.Cms.Abstractions.Blocks;
-using Aero.Cms.Abstractions.Blocks.Common;
 using Aero.Cms.Abstractions.Enums;
 using Aero.Cms.Abstractions.Http;
 using Aero.Cms.Abstractions.Http.Clients;
 using Aero.Cms.Abstractions.Models;
-using Aero.Cms.Web.Core.Blocks.Rendering;
+using Aero.Cms.Modules.Posts;
 using Aero.Core.Http;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Html;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
+using Markdig;
+using Microsoft.AspNetCore.Authorization;
 using CreatePostRequest = Aero.Cms.Modules.Posts.Requests.CreatePostRequest;
 using UpdatePostRequest = Aero.Cms.Modules.Posts.Requests.UpdatePostRequest;
 
 namespace Aero.Cms.Modules.Posts.Areas.Api.v1;
 
+/// <summary>
+/// Maps post administration, publication, import, translation, and preview endpoints.
+/// </summary>
+/// <remarks>
+/// Administrative and preview endpoints require an authenticated principal. Site-specific
+/// permission policies are applied in a later hardening phase.
+/// </remarks>
 public static class PostsApi
 {
     /// <summary>
-    /// Maps the Blog API endpoints.
+    /// Maps the blog administration and preview endpoints.
     /// </summary>
+    /// <param name="app">The route builder to extend.</param>
     public static void MapBlogApi(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup($"/{HttpConstants.ApiPrefix}admin/blogs")
-            .WithTags("Admin - Blog");
+            .WithTags("Admin - Blog")
+            .RequireAuthorization();
 
         group.MapGet("/", ListPosts)
-            .WithName("ListPosts");
+            .WithName("ListPosts")
+            .RequireAuthorization("site:read");
 
         group.MapGet("/translation-groups", ListPostTranslationGroups)
-            .WithName("ListPostTranslationGroups");
+            .WithName("ListPostTranslationGroups")
+            .RequireAuthorization("site:read");
 
         group.MapGet("/{id:long}", GetPostById)
-            .WithName("GetPostById");
+            .WithName("GetPostById")
+            .RequireAuthorization("site:read");
 
         group.MapGet("/{id:long}/translations", ListPostTranslations)
-            .WithName("ListPostTranslations");
+            .WithName("ListPostTranslations")
+            .RequireAuthorization("site:read");
 
         group.MapGet("/slug/{slug}", GetPostBySlug)
-            .WithName("GetPostBySlug");
+            .WithName("GetPostBySlug")
+            .RequireAuthorization("site:read");
 
         group.MapPost("/", CreatePost)
-            .WithName("CreatePost");
+            .WithName("CreatePost")
+            .RequireAuthorization("site:create");
 
         group.MapPost("/{id:long}/translations", ForkPostToCulture)
-            .WithName("ForkPostToCulture");
+            .WithName("ForkPostToCulture")
+            .RequireAuthorization("site:create");
 
         group.MapPost("/{id:long}/ai-translate", TranslatePostWithAi)
-            .WithName("TranslatePostWithAi");
+            .WithName("TranslatePostWithAi")
+            .RequireAuthorization("site:update");
 
         group.MapPut("/{id:long}", UpdatePost)
-            .WithName("UpdatePost");
+            .WithName("UpdatePost")
+            .RequireAuthorization("site:update");
 
         group.MapDelete("/{id:long}", DeletePost)
-            .WithName("DeletePost");
+            .WithName("DeletePost")
+            .RequireAuthorization("site:delete");
 
         group.MapDelete("/translation-groups/{translationGroupId:long}", DeletePostTranslationGroup)
-            .WithName("DeletePostTranslationGroup");
+            .WithName("DeletePostTranslationGroup")
+            .RequireAuthorization("site:delete");
 
         group.MapPost("/translation-groups/{translationGroupId:long}/publish", PublishPostTranslationGroup)
-            .WithName("PublishPostTranslationGroup");
+            .WithName("PublishPostTranslationGroup")
+            .RequireAuthorization("site:update");
 
         group.MapPost("/translation-groups/{translationGroupId:long}/unpublish", UnpublishPostTranslationGroup)
-            .WithName("UnpublishPostTranslationGroup");
+            .WithName("UnpublishPostTranslationGroup")
+            .RequireAuthorization("site:update");
 
         group.MapPost("/{id:long}/publish", PublishPost)
-            .WithName("PublishPost");
+            .WithName("PublishPost")
+            .RequireAuthorization("site:update");
 
         group.MapPost("/{id:long}/unpublish", UnpublishPost)
-            .WithName("UnpublishPost");
+            .WithName("UnpublishPost")
+            .RequireAuthorization("site:update");
 
         group.MapPost("/import", ImportPosts)
-            .WithName("ImportPosts");
+            .WithName("ImportPosts")
+            .RequireAuthorization("site:create");
 
         // Preview endpoints (moved from Headless PreviewApi)
         app.MapGet($"/{HttpConstants.ApiPrefix}admin/preview/blog-posts/{{id:long}}", PreviewBlogPost)
             .WithName("PreviewBlogPost")
-            .WithTags("Admin - Preview");
+            .WithTags("Admin - Preview")
+            .RequireAuthorization("site:read");
 
         app.MapPost($"/{HttpConstants.ApiPrefix}admin/preview/blog-posts/render-fragment", PreviewBlogPostFragment)
             .WithName("PreviewBlogPostFragment")
-            .WithTags("Admin - Preview");
+            .WithTags("Admin - Preview")
+            .RequireAuthorization("site:read");
     }
 
+    /// <summary>
+    /// Lists a current-site page and projects actor models to summary contracts.
+    /// </summary>
     private static async Task<IResult> ListPosts(
         [FromServices] IAeroPostActor postsActor,
         [FromServices] ISiteContext siteContext,
@@ -122,6 +150,9 @@ public static class PostsApi
         }
     }
 
+    /// <summary>
+    /// Loads all current-site variants, groups them in memory, and pages translation-group summaries.
+    /// </summary>
     private static async Task<IResult> ListPostTranslationGroups(
         [FromServices] IQuerySession query,
         [FromServices] ISiteContext siteContext,
@@ -163,38 +194,73 @@ public static class PostsApi
         return TypedResults.Ok(new PagedResult<BlogTranslationGroupSummary>(items, groups.Count, skip, take));
     }
 
+    /// <summary>
+    /// Loads a post by identifier and projects it to the HTTP detail contract.
+    /// </summary>
+    /// <remarks>The actor lookup is not supplied with the current site identifier.</remarks>
     private static async Task<IResult> GetPostById(
         long id,
         [FromServices] IAeroPostActor postsActor,
+        [FromServices] ISiteContext siteContext,
         CancellationToken cancellationToken = default)
     {
-        var result = await postsActor.GetByIdAsync(id, cancellationToken);
+        var result = await postsActor.GetByIdAsync(id, siteContext.SiteId, cancellationToken);
         return !string.IsNullOrWhiteSpace(result.error.Message)
             ? TypedResults.NotFound(result.error)
             : TypedResults.Ok(MapToBlogDetail(result.data));
     }
 
+    /// <summary>
+    /// Lists the culture variants associated with a source identifier.
+    /// </summary>
+    /// <remarks>The actor derives the site from the persisted source rather than from the request context.</remarks>
     private static async Task<IResult> ListPostTranslations(
         long id,
         [FromServices] IAeroPostActor postsActor,
+        [FromServices] ISiteContext siteContext,
         CancellationToken cancellationToken = default)
     {
-        var variants = await postsActor.ListCultureVariantsAsync(id, cancellationToken);
+        var source = await postsActor.GetByIdAsync(id, siteContext.SiteId, cancellationToken);
+        if (!string.IsNullOrWhiteSpace(source.error.Message))
+            return TypedResults.NotFound();
+
+        var variants = await postsActor.ListCultureVariantsAsync(id, siteContext.SiteId, cancellationToken);
         return TypedResults.Ok(variants.Select(MapToBlogDetail).ToList());
     }
 
+    /// <summary>
+    /// Persists a draft culture fork through the post actor.
+    /// </summary>
+    /// <remarks>The actor derives the site from the persisted source rather than from the request context.</remarks>
     private static async Task<IResult> ForkPostToCulture(
         long id,
         [FromBody] ForkBlogCultureRequest request,
         [FromServices] IAeroPostActor postsActor,
+        [FromServices] ISiteContext siteContext,
         CancellationToken cancellationToken = default)
     {
-        var result = await postsActor.ForkPostForCultureAsync(id, request.Culture, request.Slug, cancellationToken);
+        var source = await postsActor.GetByIdAsync(id, siteContext.SiteId, cancellationToken);
+        if (!string.IsNullOrWhiteSpace(source.error.Message))
+            return TypedResults.NotFound();
+
+        var result = await postsActor.ForkPostForCultureAsync(
+            id,
+            siteContext.SiteId,
+            request.Culture,
+            request.Slug,
+            cancellationToken);
         return !string.IsNullOrWhiteSpace(result.error.Message)
             ? TypedResults.BadRequest(new { error = result.error })
             : TypedResults.Ok(MapToBlogDetail(result.data));
     }
 
+    /// <summary>
+    /// Translates selected fields concurrently, then saves successful culture plans sequentially as drafts.
+    /// </summary>
+    /// <remarks>
+    /// Duplicate and unsupported cultures are reported per target. Saves are not wrapped in a
+    /// cross-culture transaction, so earlier targets remain persisted if a later target fails.
+    /// </remarks>
     private static async Task<IResult> TranslatePostWithAi(
         long id,
         [FromBody] AiTranslateBlogRequest request,
@@ -292,6 +358,9 @@ public static class PostsApi
             .ToList()));
     }
 
+    /// <summary>
+    /// Finds a published current-site post by slug.
+    /// </summary>
     private static async Task<IResult> GetPostBySlug(
         string slug,
         [FromServices] IAeroPostActor postsActor,
@@ -307,6 +376,13 @@ public static class PostsApi
 
     // todo - the auditservice here is not fully integrated since the port to Orleans - figure out how to integrate properly
 
+    /// <summary>
+    /// Saves a new current-site post and records an audit event after persistence.
+    /// </summary>
+    /// <remarks>
+    /// The preliminary actor slug lookup only finds published posts; the authoritative slug
+    /// reservation occurs during save. Audit logging follows persistence and is not atomic with it.
+    /// </remarks>
     private static async Task<IResult> CreatePost(
         [FromBody] CreatePostRequest request,
         [FromServices] IAeroPostActor postsActor,
@@ -340,11 +416,10 @@ public static class PostsApi
                 SeoDescription = request.SeoDescription,
                 ImageUrl = request.ImageUrl,
                 SeriesId = request.SeriesId,
+                IncludeInSearch = request.IncludeInSearch,
+                IncludeInPublicAi = request.IncludeInPublicAi,
                 PublicationState = request.PublicationState,
-                // Store raw markdown string — Orleans can't serialize MarkdownBlock
-                Content = string.IsNullOrWhiteSpace(request.MarkdownContent)
-                    ? new List<object>()
-                    : new List<object> { request.MarkdownContent },
+                MarkdownContent = request.MarkdownContent ?? string.Empty,
                 CreatedOn = DateTimeOffset.UtcNow,
                 CreatedBy = "system",
                 ModifiedBy = "system"
@@ -366,6 +441,13 @@ public static class PostsApi
         }
     }
 
+    /// <summary>
+    /// Applies editable fields, saves the post under the current site, and records an audit event.
+    /// </summary>
+    /// <remarks>
+    /// The initial identifier lookup is not site-scoped. Persistence and audit logging are separate
+    /// operations, and a logging failure can be returned after the post has been saved.
+    /// </remarks>
     private static async Task<IResult> UpdatePost(
         long id,
         [FromBody] UpdatePostRequest request,
@@ -377,10 +459,20 @@ public static class PostsApi
     {
         try
         {
+            if (request.Id != id)
+            {
+                return TypedResults.BadRequest(new ProblemDetails
+                {
+                    Title = "Post identifier mismatch",
+                    Detail = "The request body post identifier must match the route identifier.",
+                    Status = StatusCodes.Status400BadRequest
+                });
+            }
+
             var siteId = siteContext.SiteId;
 
             // Load existing post
-            var loadResult = await postsActor.GetByIdAsync(id, cancellationToken);
+            var loadResult = await postsActor.GetByIdAsync(id, siteId, cancellationToken);
             if (!string.IsNullOrWhiteSpace(loadResult.error.Message))
                 return TypedResults.NotFound(new { error = loadResult.error.Message });
 
@@ -407,14 +499,14 @@ public static class PostsApi
             existing.SeoDescription = request.SeoDescription;
             existing.ImageUrl = request.ImageUrl;
             existing.SeriesId = request.SeriesId;
+            existing.IncludeInSearch = request.IncludeInSearch;
+            existing.IncludeInPublicAi = request.IncludeInPublicAi;
             existing.PublicationState = request.PublicationState;
 
             // Update markdown content if provided
             if (request.MarkdownContent is not null)
             {
-                existing.Content = string.IsNullOrWhiteSpace(request.MarkdownContent)
-                    ? new List<object>()
-                    : new List<object> { request.MarkdownContent };
+                existing.MarkdownContent = request.MarkdownContent;
             }
 
             var result = await postsActor.SavePostAsync(existing, siteId, cancellationToken);
@@ -433,6 +525,9 @@ public static class PostsApi
         }
     }
 
+    /// <summary>
+    /// Deletes a current-site post and records an audit event after persistence.
+    /// </summary>
     private static async Task<IResult> DeletePost(
         long id,
         [FromServices] IAeroPostActor postsActor,
@@ -448,7 +543,7 @@ public static class PostsApi
             var siteId = siteContext.SiteId;
 
             // Load first for audit info
-            var loadResult = await postsActor.GetByIdAsync(id, cancellationToken);
+            var loadResult = await postsActor.GetByIdAsync(id, siteId, cancellationToken);
             if (!string.IsNullOrWhiteSpace(loadResult.error.Message))
                 return TypedResults.NotFound();
 
@@ -472,6 +567,9 @@ public static class PostsApi
         }
     }
 
+    /// <summary>
+    /// Deletes the current site's documents and reservations for a translation group.
+    /// </summary>
     private static async Task<IResult> DeletePostTranslationGroup(
         long translationGroupId,
         [FromServices] IPostContentService postService,
@@ -480,6 +578,12 @@ public static class PostsApi
         var result = await postService.DeleteTranslationGroupAsync(translationGroupId, cancellationToken);
         return result switch
         {
+            Result<int, AeroError>.Failure { Error: AeroError.NotFound } => TypedResults.NotFound(new ProblemDetails
+            {
+                Title = "Post translation group not found",
+                Detail = $"Post translation group '{translationGroupId}' was not found.",
+                Status = StatusCodes.Status404NotFound
+            }),
             Result<int, AeroError>.Ok ok => TypedResults.Ok(new DeleteBlogTranslationGroupResult(ok.Value)),
             Result<int, AeroError>.Failure failure => TypedResults.BadRequest(new ProblemDetails
             {
@@ -491,6 +595,9 @@ public static class PostsApi
         };
     }
 
+    /// <summary>
+    /// Publishes each variant in a translation group.
+    /// </summary>
     private static Task<IResult> PublishPostTranslationGroup(
         long translationGroupId,
         [FromServices] IPostContentService postService,
@@ -503,6 +610,9 @@ public static class PostsApi
             cancellationToken);
     }
 
+    /// <summary>
+    /// Returns each variant in a translation group to draft state.
+    /// </summary>
     private static Task<IResult> UnpublishPostTranslationGroup(
         long translationGroupId,
         [FromServices] IPostContentService postService,
@@ -515,6 +625,9 @@ public static class PostsApi
             cancellationToken);
     }
 
+    /// <summary>
+    /// Publishes one current-site post and logs an update audit event.
+    /// </summary>
     private static async Task<IResult> PublishPost(
         long id,
         [FromServices] IAeroPostActor postsActor,
@@ -526,6 +639,10 @@ public static class PostsApi
         try
         {
             var siteId = siteContext.SiteId;
+            var existing = await postsActor.GetByIdAsync(id, siteId, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(existing.error.Message))
+                return TypedResults.NotFound();
+
             var result = await postsActor.PublishPostAsync(id, siteId, cancellationToken);
 
             if (!string.IsNullOrWhiteSpace(result.error.Message))
@@ -542,6 +659,9 @@ public static class PostsApi
         }
     }
 
+    /// <summary>
+    /// Returns one current-site post to draft state and logs an update audit event.
+    /// </summary>
     private static async Task<IResult> UnpublishPost(
         long id,
         [FromServices] IAeroPostActor postsActor,
@@ -553,6 +673,10 @@ public static class PostsApi
         try
         {
             var siteId = siteContext.SiteId;
+            var existing = await postsActor.GetByIdAsync(id, siteId, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(existing.error.Message))
+                return TypedResults.NotFound();
+
             var result = await postsActor.UnpublishPostAsync(id, siteId, cancellationToken);
 
             if (!string.IsNullOrWhiteSpace(result.error.Message))
@@ -569,28 +693,25 @@ public static class PostsApi
         }
     }
 
+    /// <summary>
+    /// Saves variants sequentially with a common publication state.
+    /// </summary>
+    /// <remarks>There is no group transaction or rollback; processing stops on the first failed save.</remarks>
     private static async Task<IResult> SetPostTranslationGroupPublicationStateAsync(
         long translationGroupId,
         ContentPublicationState state,
         IPostContentService postService,
         CancellationToken cancellationToken)
     {
-        var variantsResult = await postService.ListCultureVariantsAsync(translationGroupId, cancellationToken);
-        if (variantsResult is Result<IReadOnlyList<PostDocument>, AeroError>.Failure variantsFailure)
-        {
-            return TypedResults.BadRequest(new ProblemDetails
+        var result = await postService.SetTranslationGroupPublicationStateAsync(
+            translationGroupId,
+            state,
+            cancellationToken);
+
+        if (result is Result<IReadOnlyList<PostDocument>, AeroError>.Failure
             {
-                Title = "Failed to load post translations",
-                Detail = GetErrorMessage(variantsFailure.Error),
-                Status = StatusCodes.Status400BadRequest
-            });
-        }
-
-        var variants = variantsResult is Result<IReadOnlyList<PostDocument>, AeroError>.Ok ok
-            ? ok.Value
-            : [];
-
-        if (variants.Count == 0)
+                Error: AeroError.NotFound
+            })
         {
             return TypedResults.NotFound(new ProblemDetails
             {
@@ -600,48 +721,57 @@ public static class PostsApi
             });
         }
 
-        var items = new List<PublicationBulkItem>();
-        foreach (var post in variants)
+        if (result is Result<IReadOnlyList<PostDocument>, AeroError>.Failure)
         {
-            post.PublicationState = state;
-            post.PublishedOn = state == ContentPublicationState.Published
-                ? post.PublishedOn ?? DateTimeOffset.UtcNow
-                : null;
-
-            var saveResult = await postService.SaveAsync(post, cancellationToken);
-            if (saveResult is Result<PostDocument, AeroError>.Failure saveFailure)
-            {
-                return TypedResults.BadRequest(new ProblemDetails
-                {
-                    Title = "Failed to update post publication state",
-                    Detail = GetErrorMessage(saveFailure.Error),
-                    Status = StatusCodes.Status400BadRequest
-                });
-            }
-
-            if (saveResult is Result<PostDocument, AeroError>.Ok saveOk)
-            {
-                items.Add(new PublicationBulkItem(
-                    saveOk.Value.Id,
-                    saveOk.Value.Culture,
-                    saveOk.Value.Title,
-                    saveOk.Value.PublicationState == ContentPublicationState.Published));
-            }
+            return TypedResults.Problem(
+                title: "Unable to update post translations",
+                detail: "The post translation publication state could not be updated.",
+                statusCode: StatusCodes.Status500InternalServerError);
         }
+
+        var ok = (Result<IReadOnlyList<PostDocument>, AeroError>.Ok)result;
+        var items = ok.Value
+            .Select(post => new PublicationBulkItem(
+                post.Id,
+                post.Culture,
+                post.Title,
+                post.PublicationState == ContentPublicationState.Published))
+            .ToList();
 
         return TypedResults.Ok(new PublicationBulkResult(items.Count, items));
     }
 
+    /// <summary>
+    /// Invokes the import pipeline and translates its railway result to an HTTP response.
+    /// </summary>
     private static async Task<IResult> ImportPosts(
         [FromBody] ImportFileRequest request,
         [FromServices] IPostImportService importService,
+        [FromServices] ISiteContext siteContext,
+        [FromServices] IAuthorizationService authorizationService,
+        HttpContext httpContext,
         [FromServices] ILoggerFactory loggerFactory,
         CancellationToken cancellationToken = default)
     {
         var logger = loggerFactory.CreateLogger(typeof(PostsApi));
         try
         {
-            var result = await importService.ImportAsync(request, cancellationToken);
+            if (string.Equals(
+                    request.DuplicateBehavior,
+                    DuplicateSlugBehavior.Overwrite,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                var updateAuthorization = await authorizationService.AuthorizeAsync(
+                    httpContext.User,
+                    policyName: "site:update");
+                if (!updateAuthorization.Succeeded)
+                    return TypedResults.Forbid();
+            }
+
+            var result = await importService.ImportAsync(
+                request,
+                siteContext.SiteId,
+                cancellationToken);
 
             if (result is Result<ImportBlogResult, AeroError>.Failure failure)
             {
@@ -665,6 +795,10 @@ public static class PostsApi
         }
     }
 
+    /// <summary>
+    /// Parses the current principal's name-identifier claim as a numeric audit identifier.
+    /// </summary>
+    /// <returns>The parsed identifier, or zero when the claim is absent or invalid.</returns>
     private static long GetUserId(IHttpContextAccessor httpContextAccessor)
     {
         var userIdClaim = httpContextAccessor.HttpContext?.User?.FindFirst(ClaimTypes.NameIdentifier);
@@ -677,16 +811,20 @@ public static class PostsApi
 
     // ── Preview handlers (moved from Headless PreviewApi) ──────────────
 
+    /// <summary>
+    /// Returns an identifier-based post preview without a publication-state or site filter.
+    /// </summary>
     private static async Task<IResult> PreviewBlogPost(
         long id,
         IAeroPostActor postsActor,
+        ISiteContext siteContext,
         ILoggerFactory loggerFactory,
         CancellationToken ct)
     {
         var logger = loggerFactory.CreateLogger(typeof(PostsApi));
         try
         {
-            var result = await postsActor.GetByIdAsync(id, ct);
+            var result = await postsActor.GetByIdAsync(id, siteContext.SiteId, ct);
             if (string.IsNullOrWhiteSpace(result.error.Message) && result.data.Id > 0)
                 return TypedResults.Ok(new PreviewResponse<PostViewModel>(result.data, "blog-post"));
 
@@ -699,20 +837,24 @@ public static class PostsApi
         }
     }
 
-    private static async Task<IResult> PreviewBlogPostFragment(
+    /// <summary>
+    /// Converts supplied Markdown to an HTML preview fragment.
+    /// </summary>
+    /// <remarks>The Markdig output is returned without an HTML sanitization pass.</remarks>
+    private static IResult PreviewBlogPostFragment(
         [FromBody] PreviewBlogPostFragmentRequest request,
-        CmsBlockHtmlRenderer blockRenderer,
         ILoggerFactory loggerFactory,
         CancellationToken ct)
     {
         var logger = loggerFactory.CreateLogger(typeof(PostsApi));
         try
         {
-            if (request.Content is null)
+            if (request.MarkdownContent is null)
                 return TypedResults.BadRequest(new { error = "Blog post content is required." });
 
-            var html = await blockRenderer.RenderBlocksAsync(request.Content, cancellationToken: ct);
-            return TypedResults.Ok(new PreviewBlogPostFragmentResponse(RenderPreviewHtml(html)));
+            ct.ThrowIfCancellationRequested();
+            var html = Markdown.ToHtml(request.MarkdownContent, PostMarkdownPipelines.Preview);
+            return TypedResults.Ok(new PreviewBlogPostFragmentResponse(html));
         }
         catch (Exception ex)
         {
@@ -721,37 +863,13 @@ public static class PostsApi
         }
     }
 
-    // ── Preview helpers ─────────────────────────────────────────────────
-
-    private static string RenderPreviewHtml(IHtmlContent content)
-    {
-        using var writer = new StringWriter();
-        content.WriteTo(writer, HtmlEncoder.Default);
-        return writer.ToString();
-    }
-
     // ── Mapping helpers ────────────────────────────────────────────────
 
     /// <summary>
-    /// Maps <see cref="PostViewModel"/> (Orleans-safe, strings in Content)
-    /// to <see cref="BlogDetail"/> (JSON-safe, <see cref="BlockBase"/> in Content).
+    /// Maps <see cref="PostViewModel"/> to the HTTP detail contract.
     /// </summary>
     private static BlogDetail MapToBlogDetail(PostViewModel vm)
     {
-        var blocks = new List<BlockBase>();
-        foreach (var item in vm.Content ?? [])
-        {
-            if (item is string markdown && !string.IsNullOrWhiteSpace(markdown))
-            {
-                blocks.Add(new MarkdownBlock
-                {
-                    Id = Snowflake.NewId(),
-                    Content = markdown,
-                    Order = blocks.Count
-                });
-            }
-        }
-
         return new BlogDetail(
             vm.Id,
             vm.Title ?? string.Empty,
@@ -761,7 +879,7 @@ public static class PostsApi
             vm.SeoDescription,
             vm.PublishedOn,
             (int)vm.PublicationState,
-            blocks,
+            vm.MarkdownContent,
             vm.TagIds ?? [],
             vm.CategoryIds ?? [],
             vm.AuthorId,
@@ -771,10 +889,15 @@ public static class PostsApi
             vm.ModifiedOn,
             vm.Culture,
             vm.TranslationGroupId,
-            vm.SeriesId
+            vm.SeriesId,
+            vm.IncludeInSearch,
+            vm.IncludeInPublicAi
         );
     }
 
+    /// <summary>
+    /// Maps a persistence document to the HTTP detail contract.
+    /// </summary>
     private static BlogDetail MapToBlogDetail(PostDocument document)
         => new(
             document.Id,
@@ -785,7 +908,7 @@ public static class PostsApi
             document.SeoDescription,
             document.PublishedOn,
             (int)document.PublicationState,
-            document.Content,
+            document.MarkdownContent,
             document.TagIds ?? [],
             document.CategoryIds ?? [],
             document.AuthorId,
@@ -795,8 +918,13 @@ public static class PostsApi
             document.ModifiedOn,
             document.Culture,
             document.TranslationGroupId,
-            document.SeriesId);
+            document.SeriesId,
+            document.IncludeInSearch,
+            document.IncludeInPublicAi);
 
+    /// <summary>
+    /// Normalizes a site's supported cultures, falling back to its default culture.
+    /// </summary>
     private static IReadOnlySet<string> GetSupportedCultures(SitesModel? site)
     {
         var cultures = site?.SupportedCultures.Count > 0
@@ -808,6 +936,9 @@ public static class PostsApi
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Sends one target-culture field set to the configured AI translation service.
+    /// </summary>
     private static async Task<AiTranslatedPostPlan> TranslatePostPlanAsync(
         PostDocument source,
         AiTranslatePostPlan plan,
@@ -833,6 +964,9 @@ public static class PostsApi
         };
     }
 
+    /// <summary>
+    /// Builds the nonblank title, slug, metadata, and Markdown fields sent to the translator.
+    /// </summary>
     private static List<TranslateDocumentField> BuildTranslatableFields(PostDocument source)
     {
         var fields = new List<TranslateDocumentField>
@@ -845,23 +979,20 @@ public static class PostsApi
         AddOptionalField(fields, "seoTitle", ContentFieldHint.SeoTitle, source.SeoTitle);
         AddOptionalField(fields, "seoDescription", ContentFieldHint.SeoDescription, source.SeoDescription);
 
-        var markdownBlocks = source.Content
-            .OfType<MarkdownBlock>()
-            .Where(x => !string.IsNullOrWhiteSpace(x.Content))
-            .Select((block, index) => new { Block = block, Index = index })
-            .ToList();
-
-        foreach (var item in markdownBlocks)
+        if (!string.IsNullOrWhiteSpace(source.MarkdownContent))
         {
             fields.Add(new TranslateDocumentField(
-                $"markdown.{item.Index}",
+                "markdown",
                 ContentFieldHint.MarkdownContent,
-                item.Block.Content));
+                source.MarkdownContent));
         }
 
         return fields;
     }
 
+    /// <summary>
+    /// Creates or reuses a target variant, applies translated fields, and persists it as a draft.
+    /// </summary>
     private static async Task<AiTranslateBlogCultureResult> SaveTranslatedPostAsync(
         long sourcePostId,
         AiTranslatePostPlan plan,
@@ -906,6 +1037,9 @@ public static class PostsApi
         };
     }
 
+    /// <summary>
+    /// Applies translated non-slug fields, retaining each target value when a translation is absent.
+    /// </summary>
     private static void ApplyTranslatedFields(PostDocument target, TranslateDocumentResponse response)
     {
         target.Title = GetTranslated(response, "title", target.Title);
@@ -913,17 +1047,12 @@ public static class PostsApi
         target.SeoTitle = GetTranslated(response, "seoTitle", target.SeoTitle);
         target.SeoDescription = GetTranslated(response, "seoDescription", target.SeoDescription);
 
-        var markdownBlocks = target.Content
-            .OfType<MarkdownBlock>()
-            .Where(x => !string.IsNullOrWhiteSpace(x.Content))
-            .Select((block, index) => new { Block = block, Index = index });
-
-        foreach (var item in markdownBlocks)
-        {
-            item.Block.Content = GetTranslated(response, $"markdown.{item.Index}", item.Block.Content);
-        }
+        target.MarkdownContent = GetTranslated(response, "markdown", target.MarkdownContent);
     }
 
+    /// <summary>
+    /// Gets and normalizes the translated slug, or returns the planned fallback.
+    /// </summary>
     private static string GetTranslatedSlug(TranslateDocumentResponse response, string fallback)
     {
         var translated = GetTranslated(response, "slug", fallback);
@@ -932,11 +1061,17 @@ public static class PostsApi
             : ContentSlugDocument.Normalize(translated);
     }
 
+    /// <summary>
+    /// Gets a nonblank translated field or its non-null fallback.
+    /// </summary>
     private static string GetTranslated(TranslateDocumentResponse response, string key, string? fallback)
         => response.TranslatedFields.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value)
             ? value
             : fallback ?? string.Empty;
 
+    /// <summary>
+    /// Adds a translation field only when its source value is nonblank.
+    /// </summary>
     private static void AddOptionalField(List<TranslateDocumentField> fields, string key, ContentFieldHint hint, string? value)
     {
         if (!string.IsNullOrWhiteSpace(value))
@@ -945,9 +1080,15 @@ public static class PostsApi
         }
     }
 
+    /// <summary>
+    /// Creates a failed per-culture translation result.
+    /// </summary>
     private static AiTranslateBlogCultureResult FailedTranslation(string culture, string error)
         => new(culture, false, null, [], error);
 
+    /// <summary>
+    /// Appends a lowercase culture suffix to a normalized source slug.
+    /// </summary>
     private static string BuildDefaultLocalizedSlug(string slug, string culture)
     {
         var suffix = culture.ToLowerInvariant();
@@ -957,6 +1098,9 @@ public static class PostsApi
             : $"{normalized}-{suffix}";
     }
 
+    /// <summary>
+    /// Extracts a human-readable message from an <see cref="AeroError"/>.
+    /// </summary>
     private static string GetErrorMessage(AeroError error) => error switch
     {
         AeroError.Error e => e.msg,
@@ -978,6 +1122,9 @@ public static class PostsApi
         _ => error.ToString()
     };
 
+    /// <summary>
+    /// Selects a display variant and projects a translation group with default-culture flags.
+    /// </summary>
     private static BlogTranslationGroupSummary MapToTranslationGroupSummary(
         long translationGroupId,
         IReadOnlyList<PostDocument> variants,
@@ -1015,26 +1162,44 @@ public static class PostsApi
                 .ToList());
     }
 
+    /// <summary>
+    /// Compares normalized culture names without case sensitivity.
+    /// </summary>
     private static bool CultureEquals(string left, string right)
         => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Captures one validated translation target and an optional existing variant.
+    /// </summary>
     private sealed record AiTranslatePostPlan(
         string Culture,
         string Slug,
         PostDocument? ExistingVariant);
 
+    /// <summary>
+    /// Captures the translation-service outcome before persistence.
+    /// </summary>
     private sealed record AiTranslatedPostPlan(
         AiTranslatePostPlan Plan,
         bool Succeeded,
         TranslateDocumentResponse? Response,
         string? Error)
     {
-        public string Culture => Plan.Culture;
+        /// <summary>
+        /// Gets the target culture.
+        /// </summary>
+public string Culture => Plan.Culture;
 
-        public static AiTranslatedPostPlan Success(AiTranslatePostPlan plan, TranslateDocumentResponse response)
+        /// <summary>
+        /// Creates a successful translated plan.
+        /// </summary>
+public static AiTranslatedPostPlan Success(AiTranslatePostPlan plan, TranslateDocumentResponse response)
             => new(plan, true, response, null);
 
-        public static AiTranslatedPostPlan Failed(AiTranslatePostPlan plan, string error)
+        /// <summary>
+        /// Creates a failed translated plan.
+        /// </summary>
+public static AiTranslatedPostPlan Failed(AiTranslatePostPlan plan, string error)
             => new(plan, false, null, error);
     }
 }

@@ -6,7 +6,7 @@ using Aero.Cms.Abstractions.Requests;
 using Aero.Cms.Core.Entities;
 using Aero.Cms.Modules.Aliases.Events;
 using Aero.Core;
-using Marten;
+using AeroDB.Sable;
 using Microsoft.Extensions.Logging;
 using Wolverine;
 using IRequest = Aero.Core.Commands.IRequest;
@@ -14,16 +14,24 @@ using IRequest = Aero.Core.Commands.IRequest;
 namespace Aero.Cms.Modules.Aliases.Grains;
 
 /// <summary>
-/// Orleans grain for alias management — wraps Marten persistence behind
-/// the <see cref="IAeroAliasActor"/> interface.
-///
-/// Follows the Marten integration pattern: <see cref="IDocumentStore"/> as a
-/// singleton, lightweight session per operation. No <see cref="IDocumentSession"/>
-/// stored as grain state.
-///
-/// Publishes Wolverine events (<see cref="AliasCreated"/>, <see cref="AliasUpdated"/>,
-/// <see cref="AliasDeleted"/>) after each mutation for cache invalidation and
-/// downstream workflows.
+/// Orleans actor implementing alias CRUD through a fresh lightweight document
+/// session per persistence operation. Successful scoped create and delete
+/// commits occur before their corresponding Wolverine event is published.
+/// <para>
+/// Its in-memory <see cref="AliasViewModel"/> state is separate from persisted
+/// aliases and is only changed by <see cref="UpdateStateAsync"/>. Collection
+/// query methods are constrained by the inherited response contract: they map
+/// a collection but return only its first item as the response's canonical value.
+/// Call <see cref="GetAllAliasesAsync"/> when the complete collection is needed.
+/// </para>
+/// <para>
+/// Mutation failures are not transactional across persistence and messaging.
+/// Persistence is committed before the <see cref="IMessageBus"/> publication is
+/// awaited, so cancellation, transport, or publication failures can propagate
+/// after the document is already committed and cannot roll it back. Persistence,
+/// uniqueness, and provider exceptions also propagate rather than being encoded
+/// in <see cref="AeroRequestResponse{AliasViewModel}"/>.
+/// </para>
 /// </summary>
 public sealed class AeroAliasGrain : AeroActor, IAeroAliasActor
 {
@@ -31,7 +39,8 @@ public sealed class AeroAliasGrain : AeroActor, IAeroAliasActor
     private readonly IMessageBus _bus;
     private AliasViewModel _state = new();
 
-    public AeroAliasGrain(
+    /// <summary>Initializes the actor with the shared document store and message bus.</summary>
+public AeroAliasGrain(
         ILogger<AeroActor> log,
         IDocumentStore store,
         IMessageBus bus)
@@ -43,10 +52,18 @@ public sealed class AeroAliasGrain : AeroActor, IAeroAliasActor
 
     // ── IHaveState<AliasViewModel> ────────────────────────────────────
 
-    public Task<AliasViewModel> GetStateAsync(CancellationToken ct)
+    /// <summary>
+    /// Returns the actor-local state without reading persistence. The cancellation
+    /// token is accepted for the interface contract but is not observed.
+    /// </summary>
+public Task<AliasViewModel> GetStateAsync(CancellationToken ct)
         => Task.FromResult(_state);
 
-    public Task UpdateStateAsync(AliasViewModel state, CancellationToken ct)
+    /// <summary>
+    /// Replaces actor-local state without writing an <see cref="AliasDocument"/>
+    /// or publishing an event. The cancellation token is not observed.
+    /// </summary>
+public Task UpdateStateAsync(AliasViewModel state, CancellationToken ct)
     {
         _state = state;
         return Task.CompletedTask;
@@ -54,103 +71,91 @@ public sealed class AeroAliasGrain : AeroActor, IAeroAliasActor
 
     // ── ICruddable<AliasViewModel, long> ──────────────────────────────
 
-    public async Task<AeroRequestResponse<AliasViewModel>> GetByIdAsync(long id, CancellationToken ct)
+    /// <summary>Loads an alias by ID, returning a response whose error message reports absence.</summary>
+public Task<AeroRequestResponse<AliasViewModel>> GetByIdAsync(long id, CancellationToken ct)
+        => Task.FromResult(Fail("A site scope is required to load an alias by identifier"));
+
+public async Task<AeroRequestResponse<AliasViewModel>> GetByIdAsync(long id, long siteId, CancellationToken ct)
+{
+    await using var session = await _store.LightweightSessionAsync();
+    var doc = await session.Query<AliasDocument>()
+        .FirstOrDefaultAsync(x => x.Id == id && x.SiteId == siteId, ct);
+    return doc is not null ? Ok(MapToViewModel(doc)) : NotFound($"Alias {id} not found");
+}
+
+    /// <summary>
+    /// Rejects the inherited identifier-only collection lookup because it has no site boundary.
+    /// </summary>
+public Task<AeroRequestResponse<AliasViewModel>> GetByIdsAsync(long[] ids, CancellationToken ct)
+        => Task.FromResult(Fail("A site scope is required to load aliases by identifier"));
+
+    /// <summary>
+    /// Rejects the inherited create contract because it has no trusted site argument.
+    /// </summary>
+public Task<AeroRequestResponse<AliasViewModel>> CreateAsync(IRequest request, CancellationToken ct)
+        => Task.FromResult(Fail("A site-scoped alias create operation is required"));
+
+public async Task<AeroRequestResponse<AliasViewModel>> CreateAliasAsync(CreateAliasRequest create, long siteId, CancellationToken ct)
+{
+    await using var session = await _store.LightweightSessionAsync();
+    var doc = new AliasDocument
     {
-        await using var session = _store.LightweightSession();
-        var doc = await session.LoadAsync<AliasDocument>(id, ct);
+        Id = Snowflake.NewId(),
+        SiteId = siteId,
+        Culture = AliasDocument.NormalizeCulture(create.Culture),
+        OldPath = AliasDocument.NormalizePath(create.OldPath),
+        NormalizedOldPath = AliasDocument.NormalizePath(create.OldPath),
+        NewPath = AliasDocument.NormalizePath(create.NewPath),
+        Notes = create.Notes,
+        OwnerId = null,
+        OwnerType = null,
+        IsAutomatic = false
+    };
+    session.Store(doc);
+    await session.SaveChangesAsync(ct);
+    await _bus.PublishAsync(new AliasCreated(doc));
+    return Ok(MapToViewModel(doc));
+}
 
-        return doc is not null
-            ? Ok(MapToViewModel(doc))
-            : NotFound($"Alias {id} not found");
-    }
+    /// <summary>
+    /// Rejects inherited updates; the administrative alias API has no update route.
+    /// </summary>
+public Task<AeroRequestResponse<AliasViewModel>> UpdateAsync(IRequest request, CancellationToken ct)
+        => Task.FromResult(Fail("Alias updates are not supported by the administrative API"));
 
-    public async Task<AeroRequestResponse<AliasViewModel>> GetByIdsAsync(long[] ids, CancellationToken ct)
-    {
-        await using var session = _store.LightweightSession();
-        var docs = await session.Query<AliasDocument>()
-            .Where(x => ids.Contains(x.Id))
-            .ToListAsync(ct);
+    /// <summary>
+    /// Rejects the inherited delete contract because it has no trusted site argument.
+    /// </summary>
+public Task<AeroRequestResponse<AliasViewModel>> DeleteAsync(IRequest request, CancellationToken ct)
+        => Task.FromResult(Fail("A site-scoped alias delete operation is required"));
 
-        var results = docs.Select(MapToViewModel).ToList();
-        return Ok(results);
-    }
-
-    public async Task<AeroRequestResponse<AliasViewModel>> CreateAsync(IRequest request, CancellationToken ct)
-    {
-        if (request is not CreateAliasRequest create)
-            return Fail("Expected CreateAliasRequest");
-
-        await using var session = _store.LightweightSession();
-
-        var doc = new AliasDocument
-        {
-            Id = Snowflake.NewId(),
-            SiteId = create.SiteId,
-            OldPath = create.OldPath,
-            NewPath = create.NewPath,
-            Notes = create.Notes
-        };
-
-        session.Store(doc);
-        await session.SaveChangesAsync(ct);
-
-        await _bus.PublishAsync(new AliasCreated(doc));
-
-        return Ok(MapToViewModel(doc));
-    }
-
-    public async Task<AeroRequestResponse<AliasViewModel>> UpdateAsync(IRequest request, CancellationToken ct)
-    {
-        if (request is not UpdateAliasRequest update)
-            return Fail("Expected UpdateAliasRequest");
-
-        await using var session = _store.LightweightSession();
-        var doc = await session.LoadAsync<AliasDocument>(update.Id, ct);
-
-        if (doc is null)
-            return NotFound($"Alias {update.Id} not found");
-
-        doc.OldPath = update.OldPath;
-        doc.NewPath = update.NewPath;
-        doc.Notes = update.Notes;
-        doc.ModifiedOn = DateTimeOffset.UtcNow;
-
-        session.Store(doc);
-        await session.SaveChangesAsync(ct);
-
-        await _bus.PublishAsync(new AliasUpdated(doc));
-
-        return Ok(MapToViewModel(doc));
-    }
-
-    public async Task<AeroRequestResponse<AliasViewModel>> DeleteAsync(IRequest request, CancellationToken ct)
-    {
-        if (request is not DeleteAliasRequest delete)
-            return Fail("Expected DeleteAliasRequest");
-
-        await using var session = _store.LightweightSession();
-        var doc = await session.LoadAsync<AliasDocument>(delete.Id, ct);
-
-        if (doc is null)
-            return NotFound($"Alias {delete.Id} not found");
-
-        session.Delete(doc);
-        await session.SaveChangesAsync(ct);
-
-        await _bus.PublishAsync(new AliasDeleted(doc));
-
-        return Ok(MapToViewModel(doc));
-    }
+public async Task<AeroRequestResponse<AliasViewModel>> DeleteAliasAsync(long id, long siteId, CancellationToken ct)
+{
+    await using var session = await _store.LightweightSessionAsync();
+    var doc = await session.Query<AliasDocument>()
+        .FirstOrDefaultAsync(x => x.Id == id && x.SiteId == siteId, ct);
+    if (doc is null) return NotFound($"Alias {id} not found");
+    session.Delete(doc);
+    await session.SaveChangesAsync(ct);
+    await _bus.PublishAsync(new AliasDeleted(doc));
+    return Ok(MapToViewModel(doc));
+}
 
     // ── ICanFindBySite<AliasViewModel, long> ──────────────────────────
 
-    public async Task<AeroRequestResponse<AliasViewModel>> GetBySiteIdAsync(
+    /// <summary>
+    /// Gets a page of aliases for a site ordered by old path. Page and row values
+    /// are used directly to calculate the query offset and are not validated.
+    /// As with other collection response methods, only the first result is
+    /// returned as the response's primary value.
+    /// </summary>
+public async Task<AeroRequestResponse<AliasViewModel>> GetBySiteIdAsync(
         long siteId,
         int page = 1,
         int rows = 10,
         CancellationToken ct = default)
     {
-        await using var session = _store.LightweightSession();
+        await using var session = await _store.LightweightSessionAsync();
 
         var docs = await session.Query<AliasDocument>()
             .Where(x => x.SiteId == siteId)
@@ -165,7 +170,12 @@ public sealed class AeroAliasGrain : AeroActor, IAeroAliasActor
 
     // ── ICanFindBySlug (long key + string key overloads) ──────────────
 
-    public Task<AeroRequestResponse<AliasViewModel>> GetBySlugAsync(long siteId, string slug, CancellationToken ct)
+    /// <summary>
+    /// Finds aliases for a site whose old or new path exactly equals
+    /// <paramref name="slug"/>. This actor query does not normalize the input;
+    /// only the first match is available as the response's primary value.
+    /// </summary>
+public Task<AeroRequestResponse<AliasViewModel>> GetBySlugAsync(long siteId, string slug, CancellationToken ct)
         => GetBySlugCoreAsync(siteId, slug, ct);
 
     Task<AeroRequestResponse<AliasViewModel>> ICanFindBySlug<AliasViewModel, string>.GetBySlugAsync(string siteId, string slug, CancellationToken ct)
@@ -178,7 +188,7 @@ public sealed class AeroAliasGrain : AeroActor, IAeroAliasActor
 
     private async Task<AeroRequestResponse<AliasViewModel>> GetBySlugCoreAsync(long siteId, string slug, CancellationToken ct)
     {
-        await using var session = _store.LightweightSession();
+        await using var session = await _store.LightweightSessionAsync();
 
         var docs = await session.Query<AliasDocument>()
             .Where(x => x.SiteId == siteId && (x.OldPath == slug || x.NewPath == slug))
@@ -190,18 +200,20 @@ public sealed class AeroAliasGrain : AeroActor, IAeroAliasActor
 
     // ── IAeroAliasActor.GetAllAliasesAsync ────────────────────────────
 
-    public async Task<List<AliasViewModel>> GetAllAliasesAsync(
-        long? siteId = null,
+    /// <summary>
+    /// Gets all aliases for the supplied site, ordered by old path.
+    /// Unlike the inherited collection response methods, this method returns the
+    /// complete mapped collection.
+    /// </summary>
+public async Task<List<AliasViewModel>> GetAllAliasesAsync(
+        long siteId,
         CancellationToken ct = default)
     {
-        await using var session = _store.LightweightSession();
+        await using var session = await _store.LightweightSessionAsync();
 
-        IQueryable<AliasDocument> query = session.Query<AliasDocument>();
-
-        if (siteId.HasValue)
-            query = query.Where(x => x.SiteId == siteId.Value);
-
-        var docs = await query.OrderBy(x => x.OldPath).ToListAsync(ct);
+        var docs = await session.Query<AliasDocument>()
+            .Where(x => x.SiteId == siteId)
+            .OrderBy(x => x.OldPath).ToListAsync(ct);
         return docs.Select(MapToViewModel).ToList();
     }
 
@@ -233,6 +245,9 @@ public sealed class AeroAliasGrain : AeroActor, IAeroAliasActor
         OldPath = doc.OldPath,
         NewPath = doc.NewPath,
         Notes = doc.Notes,
+        Culture = doc.Culture,
+        StatusCode = doc.StatusCode,
+        IsAutomatic = doc.IsAutomatic,
         CreatedOn = doc.CreatedOn,
         ModifiedOn = doc.ModifiedOn,
         CreatedBy = doc.CreatedBy,

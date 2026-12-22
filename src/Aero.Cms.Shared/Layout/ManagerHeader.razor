@@ -15,6 +15,7 @@
 @inject AdminStateContainer AdminState
 @inject ISitesHttpClient SitesClient
 @inject AppState AppState
+@inject ManagerAssistantState AssistantState
 @inject IJSRuntime JS
 @inject ILogger<ManagerHeader> Logger
 @inject IStringLocalizer<Aero.Cms.Shared.Localization.ManagerResource> L
@@ -22,9 +23,12 @@
 <header class="pe-header" id="aero-header">
     <div class="pe-header-left">
         <a href="/manager" class="pe-logo">
-            <div class="pe-logo-icon">
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"></path></svg>
-            </div>
+            <img class="pe-logo-image"
+                 src="_content/Aero.Cms.Shared/images/brand/aero-mark-48.png"
+                 srcset="_content/Aero.Cms.Shared/images/brand/aero-mark-48.png 1x, _content/Aero.Cms.Shared/images/brand/aero-mark-96.png 2x"
+                 width="28"
+                 height="28"
+                 alt="Aero CMS" />
             <span class="pe-logo-text">AERO</span>
         </a>
 
@@ -42,7 +46,9 @@
         <nav class="pe-nav">
             <div class="relative" @onclick:stopPropagation>
                 <button class="flex items-center gap-2 pe-btn pe-btn-ghost pe-btn-sm font-semibold"
-                        @onclick="ToggleNavDropdown">
+                        @onclick="HandleHeaderSiteControlAsync"
+                        aria-label="@(currentSite is null ? L["Select Site"] : L["Open manager navigation"])"
+                        aria-expanded="@(currentSite is null ? _showSitePicker : _showNavDropdown)">
                     @if (currentSite is not null)
                     {
                         <span>@currentSite.Name</span>
@@ -53,7 +59,7 @@
                         <span class="text-gray-400">@L["No site selected"]</span>
                     }
                     <svg class="w-4 h-4 transition-transform duration-150" 
-                         style="transform: @(_showNavDropdown ? "rotate(180deg)" : "rotate(0deg)")"
+                         style="transform: @((currentSite is null ? _showSitePicker : _showNavDropdown) ? "rotate(180deg)" : "rotate(0deg)")"
                          viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <polyline points="6 9 12 15 18 9"></polyline>
                     </svg>
@@ -82,6 +88,17 @@
     </div>
 
     <div class="pe-header-right">
+        <button type="button"
+                class="pe-btn pe-btn-ghost pe-btn-sm flex items-center gap-2"
+                @onclick="AssistantState.Toggle"
+                aria-label="Open Aero assistant"
+                aria-expanded="@AssistantState.IsOpen">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"></path>
+                <path d="M8 9h8M8 13h5"></path>
+            </svg>
+            <span class="hidden md:inline">Assistant</span>
+        </button>
         <div class="relative" @onclick:stopPropagation>
             <button class="pe-btn pe-btn-ghost pe-btn-sm flex items-center gap-2"
                     @onclick="ToggleUserDropdown">
@@ -314,6 +331,17 @@
     private void ToggleNavDropdown()
     {
         _showNavDropdown = !_showNavDropdown;
+    }
+
+    private async Task HandleHeaderSiteControlAsync()
+    {
+        if (currentSite is null)
+        {
+            await ShowSitePickerAsync();
+            return;
+        }
+
+        ToggleNavDropdown();
     }
 
     private void DismissNavDropdown()

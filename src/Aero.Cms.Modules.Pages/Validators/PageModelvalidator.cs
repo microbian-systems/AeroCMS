@@ -1,15 +1,31 @@
-﻿using Aero.Cms.Abstractions.Enums;
+using Aero.Cms.Abstractions.Enums;
+using Aero.Cms.Abstractions.Pages.Rendering;
 using FluentValidation;
 
 namespace Aero.Cms.Modules.Pages.Validators;
 
+/// <summary>
+/// Validates page identifiers, slugs, materialized paths, hierarchy values, and
+/// publication-state enum values.
+/// </summary>
 public class PageDocumentValidator : AbstractValidator<PageDocument>
 {
-    public PageDocumentValidator()
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PageDocumentValidator"/> class.
+    /// </summary>
+    /// <remarks>
+    /// Homepage slugs are exempt from the ordinary lower-case segment pattern. Parent
+    /// validation rejects only non-positive identifiers and direct self-parenting; it
+    /// does not query the store for parent existence or detect longer cycles.
+    /// </remarks>
+public PageDocumentValidator()
     {
         RuleFor(x => x.Id).GreaterThan(0);
         RuleFor(x => x.SiteId).GreaterThan(0);
         RuleFor(x => x.Title).NotNull().NotEmpty();
+        RuleFor(x => x.RendererId)
+            .Must(rendererId => PageRendererIds.IsValid(PageRendererIds.NormalizeOrDefault(rendererId)))
+            .WithMessage("The page renderer identifier is invalid.");
         
         // Slug validation — homepage uses "/", exempted from the segment pattern
         RuleFor(x => x.Slug)
@@ -30,6 +46,11 @@ public class PageDocumentValidator : AbstractValidator<PageDocument>
             .WithMessage("Path must not contain double slashes.")
             .Must(path => !path.EndsWith("/") || path == "/")
             .WithMessage("Path must not end with '/' (except root).");
+
+        RuleFor(x => x.DraftRouteTemplate)
+            .Must(template => string.IsNullOrWhiteSpace(template)
+                || PageRouteTemplate.Parse(template).IsSuccess)
+            .WithMessage("The page route template is invalid.");
 
         // Hierarchy
         RuleFor(x => x.Depth)

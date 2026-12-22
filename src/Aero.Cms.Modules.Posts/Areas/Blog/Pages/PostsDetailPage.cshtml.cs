@@ -2,9 +2,13 @@ using Aero.Cms.Abstractions.Actors;
 using Aero.Cms.Abstractions.Models;
 using Aero.Cms.Abstractions.Enums;
 using Aero.Cms.Abstractions.Interfaces;
+using Aero.Cms.Modules.Posts;
 using Aero.Cms.Shared.Components;
 using Aero.Cms.Shared.Localization;
 using Aero.Core.Http;
+using Markdig;
+using Markdig.Renderers.Html;
+using Markdig.Syntax;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.AspNetCore.OutputCaching;
@@ -13,29 +17,87 @@ using System.Globalization;
 
 namespace Aero.Cms.Modules.Posts.Areas.Blog.Pages;
 
+/// <summary>
+/// Loads a public culture-aware post page or an authenticated draft preview.
+/// </summary>
+/// <param name="postActor">The actor used for post, taxonomy, and author queries.</param>
+/// <param name="siteContext">The current site boundary.</param>
+/// <remarks>
+/// Public lookups return only published posts. Draft lookups require an authenticated principal,
+/// are constrained to the current site by the actor, and disable response caching.
+/// </remarks>
 [ResponseCache(Duration = 300, Location = ResponseCacheLocation.Any)]
 [OutputCache(PolicyName = "BlogPolicy")]
 public class PostsDetailPageModel(
     IAeroPostActor postActor,
     ISiteContext siteContext) : PageModel
 {
-    [BindProperty(SupportsGet = true)]
+    /// <summary>
+    /// Gets or sets the route slug for a public post request.
+    /// </summary>
+[BindProperty(SupportsGet = true)]
     public string Slug { get; set; } = string.Empty;
 
-    [BindProperty(SupportsGet = true)]
+    /// <summary>
+    /// Gets or sets the draft identifier supplied by the internal preview route.
+    /// </summary>
+[BindProperty(SupportsGet = true)]
     public long? DraftId { get; set; }
 
-    public PostViewModel? Post { get; private set; }
-    public Dictionary<long, string> TagNames { get; private set; } = [];
-    public (string? Name, string? Bio, string? AvatarUrl)? PostAuthor { get; private set; }
-    public string RequestedCulture { get; private set; } = "en-US";
-    public string RenderedCulture { get; private set; } = "en-US";
-    public bool IsCultureFallback { get; private set; }
-    public string CanonicalUrl { get; private set; } = string.Empty;
-    public IReadOnlyList<AlternatePostLink> AlternateLinks { get; private set; } = [];
-    public IReadOnlyList<CultureSwitcherLink> CultureSwitcherLinks { get; private set; } = [];
+    /// <summary>
+    /// Gets the post selected for rendering after a successful request.
+    /// </summary>
+public PostViewModel? Post { get; private set; }
+    /// <summary>
+    /// Gets the current site's mapping of tag identifiers to display names.
+    /// </summary>
+public Dictionary<long, string> TagNames { get; private set; } = [];
+    /// <summary>
+    /// Gets the optional author summary for the selected post.
+    /// </summary>
+public (string? Name, string? Bio, string? AvatarUrl)? PostAuthor { get; private set; }
+    /// <summary>
+    /// Gets the request UI culture used for lookup.
+    /// </summary>
+public string RequestedCulture { get; private set; } = "en-US";
+    /// <summary>
+    /// Gets the culture of the variant that was actually rendered.
+    /// </summary>
+public string RenderedCulture { get; private set; } = "en-US";
+    /// <summary>
+    /// Gets a value indicating whether the rendered variant differs from the requested culture.
+    /// </summary>
+public bool IsCultureFallback { get; private set; }
+    /// <summary>
+    /// Gets the absolute culture-specific URL for the rendered variant.
+    /// </summary>
+public string CanonicalUrl { get; private set; } = string.Empty;
+    /// <summary>
+    /// Gets the absolute alternate URLs for published culture variants.
+    /// </summary>
+public IReadOnlyList<AlternatePostLink> AlternateLinks { get; private set; } = [];
+    /// <summary>
+    /// Gets the alternate URLs projected for the site culture switcher.
+    /// </summary>
+public IReadOnlyList<CultureSwitcherLink> CultureSwitcherLinks { get; private set; } = [];
+    /// <summary>
+    /// Gets the server-rendered Markdown HTML with stable heading anchors.
+    /// </summary>
+public string RenderedMarkdown { get; private set; } = string.Empty;
+    /// <summary>
+    /// Gets the article overview and authored section headings for the on-page navigation.
+    /// </summary>
+public IReadOnlyList<BlogTableOfContentsItem> TableOfContents { get; private set; } = [];
 
-    public async Task<IActionResult> OnGetAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Resolves the requested post and prepares canonical, alternate, taxonomy, and author data.
+    /// </summary>
+    /// <param name="cancellationToken">A token used to cancel actor calls.</param>
+    /// <returns>
+    /// The page result, <c>401</c> for an unauthenticated draft request, or <c>404</c> when no
+    /// eligible post can be resolved.
+    /// </returns>
+public async Task<IActionResult> OnGetAsync(CancellationToken cancellationToken = default)
     {
         PostViewModel? post;
         RequestedCulture = CultureInfo.CurrentUICulture.Name;
@@ -75,6 +137,10 @@ public class PostsDetailPageModel(
         }
 
         Post = post;
+        RenderedMarkdown = string.IsNullOrWhiteSpace(post.MarkdownContent)
+            ? string.Empty
+            : Markdown.ToHtml(post.MarkdownContent, PostMarkdownPipelines.Public);
+        TableOfContents = ExtractTableOfContents(post.MarkdownContent);
         RenderedCulture = post.Culture;
         IsCultureFallback = !string.Equals(RequestedCulture, RenderedCulture, StringComparison.OrdinalIgnoreCase);
         CanonicalUrl = BuildCultureUrl(RenderedCulture, $"blog/{post.Slug}");
@@ -88,9 +154,45 @@ public class PostsDetailPageModel(
         return Page();
     }
 
+    private static IReadOnlyList<BlogTableOfContentsItem> ExtractTableOfContents(string? markdown)
+    {
+        if (string.IsNullOrWhiteSpace(markdown))
+            return [];
+
+        var document = Markdown.Parse(markdown, PostMarkdownPipelines.Public);
+        var headings = new List<BlogTableOfContentsItem>
+        {
+            new("Article", "article-content", 2)
+        };
+
+        foreach (var heading in document.Descendants<HeadingBlock>())
+        {
+            if (heading.Level is not (2 or 3))
+                continue;
+
+            var anchorId = heading.TryGetAttributes()?.Id;
+            var text = heading.Inline?.FirstChild?.ToString();
+            if (string.IsNullOrWhiteSpace(anchorId) || string.IsNullOrWhiteSpace(text))
+                continue;
+
+            headings.Add(new BlogTableOfContentsItem(text, anchorId, heading.Level));
+        }
+
+        return headings;
+    }
+
+    /// <summary>
+    /// Builds alternate links from distinct published variants in the post's translation group.
+    /// </summary>
+    /// <param name="post">The rendered post used as a fallback when the actor returns no variants.</param>
+    /// <param name="cancellationToken">A token used to cancel the actor call.</param>
+    /// <returns>Culture links plus an <c>x-default</c> link when the default-culture variant exists.</returns>
     private async Task<IReadOnlyList<AlternatePostLink>> BuildAlternateLinksAsync(PostViewModel post, CancellationToken cancellationToken)
     {
-        var variants = await postActor.ListCultureVariantsAsync(post.Id, cancellationToken);
+        var variants = await postActor.ListCultureVariantsAsync(
+            post.Id,
+            siteContext.SiteId,
+            cancellationToken);
         if (variants.Count == 0)
             variants = [post];
 
@@ -120,6 +222,11 @@ public class PostsDetailPageModel(
         return links;
     }
 
+    /// <summary>
+    /// Converts alternate links into unique culture-switcher entries and marks the active culture.
+    /// </summary>
+    /// <param name="alternateLinks">The SEO alternate links, including any <c>x-default</c> entry.</param>
+    /// <returns>Unique culture links excluding <c>x-default</c>.</returns>
     private IReadOnlyList<CultureSwitcherLink> BuildCultureSwitcherLinks(IReadOnlyList<AlternatePostLink> alternateLinks)
         => alternateLinks
             .Where(link => !string.Equals(link.Hreflang, "x-default", StringComparison.OrdinalIgnoreCase))
@@ -132,9 +239,18 @@ public class PostsDetailPageModel(
             .Select(group => group.First())
             .ToList();
 
+    /// <summary>
+    /// Builds an absolute URL under the request scheme, host, and path base.
+    /// </summary>
+    /// <param name="culture">The culture segment to normalize into the path.</param>
+    /// <param name="slug">The optional path following the culture segment.</param>
+    /// <returns>The absolute culture-specific URL.</returns>
     private string BuildCultureUrl(string culture, string? slug)
         => UriHelper.BuildAbsolute(Request.Scheme, Request.Host, Request.PathBase, AeroCultureRoute.BuildCulturePath(culture, slug));
 
+    /// <summary>
+    /// Disables storage for draft previews or enables a five-minute public cache for published pages.
+    /// </summary>
     private void ApplyResponseCacheHeaders()
     {
         if (DraftId is not null)
@@ -148,5 +264,15 @@ public class PostsDetailPageModel(
         Response.Headers.CacheControl = "public,max-age=300";
     }
 
-    public sealed record AlternatePostLink(string Hreflang, string Href);
+    /// <summary>
+    /// Associates an SEO language code with an absolute post URL.
+    /// </summary>
+    /// <param name="Hreflang">The normalized culture code or <c>x-default</c>.</param>
+    /// <param name="Href">The absolute alternate URL.</param>
+public sealed record AlternatePostLink(string Hreflang, string Href);
+
+/// <summary>
+/// Describes an anchored article heading shown in the public post table of contents.
+/// </summary>
+public sealed record BlogTableOfContentsItem(string Text, string AnchorId, int Level);
 }

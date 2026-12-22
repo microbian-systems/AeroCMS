@@ -9,13 +9,21 @@ using static Aero.Core.Railway.Prelude;
 
 namespace Aero.Cms.Modules.Footer.Services;
 
+/// <summary>
+/// Implements footer authoring with event streams, inline projections, and current-site checks.
+/// </summary>
+/// <remarks>
+/// Reads are uncached. Publish, default-selection, and archive messages are optional and occur after
+/// the database commit; a messaging exception can therefore yield a failure after state was committed.
+/// </remarks>
 public sealed class FooterService(
     IDocumentSession session,
     ISiteContext siteContext,
     ILogger<FooterService> logger,
     IMessageBus? bus = null) : IFooterService
 {
-    public async Task<Result<(IReadOnlyList<FooterDocument> Items, long TotalCount), AeroError>> ListAsync(
+    /// <inheritdoc />
+public async Task<Result<(IReadOnlyList<FooterDocument> Items, long TotalCount), AeroError>> ListAsync(
         int skip = 0,
         int take = 20,
         string? search = null,
@@ -32,13 +40,13 @@ public sealed class FooterService(
                 query = query.Where(x => x.Name.ToLower().Contains(s) || x.Key.ToLower().Contains(s));
             }
 
-            var stats = new global::Marten.Linq.QueryStatistics();
-            var items = await ((global::Marten.Linq.IMartenQueryable<FooterDocument>)query)
+            var stats = new global::AeroDB.Sable.QueryStatistics();
+            var items = await ((global::AeroDB.Sable.ISableQueryable<FooterDocument>)query)
                 .OrderBy(x => x.Name)
                 .Stats(out stats)
                 .Skip(skip)
                 .Take(take)
-                .ToListAsync(token: cancellationToken);
+                .ToListAsync(cancellationToken);
 
             return Ok<(IReadOnlyList<FooterDocument> Items, long TotalCount), AeroError>((items, stats.TotalResults));
         }
@@ -49,7 +57,8 @@ public sealed class FooterService(
         }
     }
 
-    public async Task<Result<FooterDocument, AeroError>> GetAsync(long id, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<FooterDocument, AeroError>> GetAsync(long id, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -68,7 +77,8 @@ public sealed class FooterService(
         }
     }
 
-    public async Task<Result<FooterDetail, AeroError>> GetDetailAsync(long id, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<FooterDetail, AeroError>> GetDetailAsync(long id, CancellationToken cancellationToken = default)
     {
         var footerResult = await GetAsync(id, cancellationToken);
         if (footerResult is Result<FooterDocument, AeroError>.Failure failure)
@@ -82,7 +92,8 @@ public sealed class FooterService(
         return Ok<FooterDetail, AeroError>(MapDetail(footer, snapshot, version));
     }
 
-    public async Task<Result<IReadOnlyList<FooterDetail>, AeroError>> ListCultureVariantsAsync(
+    /// <inheritdoc />
+public async Task<Result<IReadOnlyList<FooterDetail>, AeroError>> ListCultureVariantsAsync(
         long id,
         CancellationToken cancellationToken = default)
     {
@@ -101,7 +112,7 @@ public sealed class FooterService(
                             x.TranslationGroupId == TranslationGroupId &&
                             x.State != FooterLifecycleState.Archived)
                 .OrderBy(x => x.Culture)
-                .ToListAsync(token: cancellationToken);
+                .ToListAsync(cancellationToken);
 
             var details = new List<FooterDetail>(variants.Count);
             foreach (var variant in variants)
@@ -120,7 +131,8 @@ public sealed class FooterService(
         }
     }
 
-    public async Task<Result<long?, AeroError>> GetDefaultIdAsync(long siteId, CancellationToken cancellationToken = default)
+    /// <inheritdoc />
+public async Task<Result<long?, AeroError>> GetDefaultIdAsync(long siteId, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -140,19 +152,24 @@ public sealed class FooterService(
         }
     }
 
-    public async Task<Result<FooterSnapshot?, AeroError>> GetPublishedSnapshotAsync(
+    /// <inheritdoc />
+public async Task<Result<FooterSnapshot?, AeroError>> GetPublishedSnapshotAsync(
+        long siteId,
         long id,
         CancellationToken cancellationToken = default)
     {
         try
         {
             var footer = await session.LoadAsync<FooterDocument>(id, cancellationToken);
-            if (footer is null || footer.State == FooterLifecycleState.Archived || !footer.HasPublishedSnapshot)
+            if (footer is null ||
+                footer.SiteId != siteId ||
+                footer.State == FooterLifecycleState.Archived ||
+                !footer.HasPublishedSnapshot)
             {
                 return Ok<FooterSnapshot?, AeroError>(null);
             }
 
-            var events = await session.Events.FetchStreamAsync(FooterStreams.Footer(id), token: cancellationToken);
+            var events = await session.Events.FetchStreamAsync(FooterStreams.Footer(id), ct: cancellationToken);
             var published = events
                 .OrderByDescending(x => x.Version)
                 .Select(x => x.Data)
@@ -172,7 +189,8 @@ public sealed class FooterService(
         }
     }
 
-    public async Task<Result<FooterSnapshot?, AeroError>> ResolveSnapshotAsync(
+    /// <inheritdoc />
+public async Task<Result<FooterSnapshot?, AeroError>> ResolveSnapshotAsync(
         long siteId,
         CancellationToken cancellationToken = default)
     {
@@ -188,7 +206,9 @@ public sealed class FooterService(
             if (footerId is not null)
             {
                 footerId = await ResolveCultureVariantIdAsync(siteId, footerId.Value, GetCurrentCulture(), cancellationToken);
-                return await GetPublishedSnapshotAsync(footerId.Value, cancellationToken);
+                return footerId is null
+                    ? Ok<FooterSnapshot?, AeroError>(null)
+                    : await GetPublishedSnapshotAsync(siteId, footerId.Value, cancellationToken);
             }
 
             var fallback = await session.Query<FooterDocument>()
@@ -196,9 +216,19 @@ public sealed class FooterService(
                 .OrderBy(x => x.CreatedOn)
                 .FirstOrDefaultAsync(cancellationToken);
 
-            return fallback is null
+            if (fallback is null)
+            {
+                return Ok<FooterSnapshot?, AeroError>(null);
+            }
+
+            var resolvedFallbackId = await ResolveCultureVariantIdAsync(
+                siteId,
+                fallback.Id,
+                GetCurrentCulture(),
+                cancellationToken);
+            return resolvedFallbackId is null
                 ? Ok<FooterSnapshot?, AeroError>(null)
-                : await GetPublishedSnapshotAsync(fallback.Id, cancellationToken);
+                : await GetPublishedSnapshotAsync(siteId, resolvedFallbackId.Value, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -211,7 +241,8 @@ public sealed class FooterService(
         }
     }
 
-    public async Task<Result<FooterDocument, AeroError>> CreateAsync(
+    /// <inheritdoc />
+public async Task<Result<FooterDocument, AeroError>> CreateAsync(
         CreateFooterRequest request,
         long? userId = null,
         CancellationToken cancellationToken = default)
@@ -227,7 +258,7 @@ public sealed class FooterService(
             var culture = await GetSiteDefaultCultureAsync(cancellationToken);
             var key = FooterDocument.NormalizeKey(string.IsNullOrWhiteSpace(request.Name) ? "footer" : request.Name);
             var duplicate = await session.Query<FooterDocument>()
-                .AnyAsync(x => x.SiteId == siteId && x.Culture == culture && x.Key == key, cancellationToken);
+                .Where(x => x.SiteId == siteId && x.Culture == culture && x.Key == key).AnyAsync(cancellationToken);
             if (duplicate)
             {
                 return Fail<FooterDocument, AeroError>(AeroError.ConflictError($"Footer key '{key}' already exists for this site."));
@@ -241,7 +272,7 @@ public sealed class FooterService(
             var created = new FooterCreated(siteId, request.Name, key, request.Description, userId, now, Culture: culture, TranslationGroupId: id);
             var draftSaved = new FooterDraftSaved(siteId, request.Name, key, request.Description, snapshot, userId, now, "Initial draft");
 
-            session.Events.StartStream(FooterStreams.Footer(id), created, draftSaved);
+            session.Events.StartStream(FooterStreams.Footer(id), new object[] { created, draftSaved });
             await session.SaveChangesAsync(cancellationToken);
 
             var footer = FooterDocument.Create(id, created);
@@ -255,7 +286,8 @@ public sealed class FooterService(
         }
     }
 
-    public async Task<Result<FooterDocument, AeroError>> SaveDraftAsync(
+    /// <inheritdoc />
+public async Task<Result<FooterDocument, AeroError>> SaveDraftAsync(
         long id,
         UpdateFooterRequest request,
         long expectedVersion,
@@ -285,7 +317,7 @@ public sealed class FooterService(
                 DateTimeOffset.UtcNow,
                 null);
 
-            await session.Events.AppendOptimistic(FooterStreams.Footer(id), cancellationToken, draftSaved);
+            await session.Events.AppendOptimistic(FooterStreams.Footer(id), expectedVersion, [draftSaved], cancellationToken);
             await session.SaveChangesAsync(cancellationToken);
 
             footer.Apply(draftSaved);
@@ -302,7 +334,8 @@ public sealed class FooterService(
         }
     }
 
-    public async Task<Result<FooterDocument, AeroError>> PublishAsync(
+    /// <inheritdoc />
+public async Task<Result<FooterDocument, AeroError>> PublishAsync(
         long id,
         long expectedVersion,
         long? userId = null,
@@ -328,7 +361,7 @@ public sealed class FooterService(
             draft.Snapshot.Validate();
             var published = new FooterPublished(footer.SiteId, draft.Snapshot, userId, DateTimeOffset.UtcNow, draft.ChangeNote);
 
-            await session.Events.AppendOptimistic(FooterStreams.Footer(id), cancellationToken, published);
+            await session.Events.AppendOptimistic(FooterStreams.Footer(id), expectedVersion, [published], cancellationToken);
             await session.SaveChangesAsync(cancellationToken);
 
             footer.Apply(published);
@@ -346,7 +379,8 @@ public sealed class FooterService(
         }
     }
 
-    public async Task<Result<bool, AeroError>> SetDefaultAsync(
+    /// <inheritdoc />
+public async Task<Result<bool, AeroError>> SetDefaultAsync(
         long id,
         long? userId = null,
         CancellationToken cancellationToken = default)
@@ -371,9 +405,9 @@ public sealed class FooterService(
             var streamKey = FooterStreams.SiteSettings(footer.SiteId);
 
             if (settings is null)
-                session.Events.StartStream(streamKey, changed);
+                session.Events.StartStream(streamKey, new object[] { changed });
             else
-                session.Events.Append(streamKey, changed);
+                session.Events.Append(streamKey, new object[] { changed });
 
             await session.SaveChangesAsync(cancellationToken);
             await PublishFooterChangedAsync(footer.Id, footer.SiteId, FooterChangeKind.DefaultChanged, changed.ChangedOn, cancellationToken);
@@ -386,7 +420,8 @@ public sealed class FooterService(
         }
     }
 
-    public async Task<Result<bool, AeroError>> ArchiveAsync(
+    /// <inheritdoc />
+public async Task<Result<bool, AeroError>> ArchiveAsync(
         long id,
         long expectedVersion,
         long? userId = null,
@@ -404,7 +439,7 @@ public sealed class FooterService(
             await EnsureExpectedVersionAsync(id, expectedVersion, cancellationToken);
 
             var archived = new FooterArchived(footer.SiteId, userId, DateTimeOffset.UtcNow);
-            await session.Events.AppendOptimistic(FooterStreams.Footer(id), cancellationToken, archived);
+            await session.Events.AppendOptimistic(FooterStreams.Footer(id), expectedVersion, [archived], cancellationToken);
             await session.SaveChangesAsync(cancellationToken);
 
             footer.Apply(archived);
@@ -424,7 +459,7 @@ public sealed class FooterService(
 
     private async Task<FooterSnapshot> LoadEditorSnapshotAsync(FooterDocument footer, CancellationToken cancellationToken)
     {
-        var events = await session.Events.FetchStreamAsync(FooterStreams.Footer(footer.Id), token: cancellationToken);
+        var events = await session.Events.FetchStreamAsync(FooterStreams.Footer(footer.Id), ct: cancellationToken);
         var published = events
             .OrderByDescending(x => x.Version)
             .Select(x => x.Data)
@@ -447,7 +482,7 @@ public sealed class FooterService(
 
     private async Task<FooterDraftSaved?> LoadLatestDraftAsync(long id, CancellationToken cancellationToken)
     {
-        var events = await session.Events.FetchStreamAsync(FooterStreams.Footer(id), token: cancellationToken);
+        var events = await session.Events.FetchStreamAsync(FooterStreams.Footer(id), ct: cancellationToken);
         var latestDraft = events.OrderByDescending(x => x.Version).FirstOrDefault(x => x.Data is FooterDraftSaved);
         if (latestDraft is null)
         {
@@ -486,7 +521,8 @@ public sealed class FooterService(
         }
     }
 
-    public async Task<Result<FooterDocument, AeroError>> ForkToCultureAsync(
+    /// <inheritdoc />
+public async Task<Result<FooterDocument, AeroError>> ForkToCultureAsync(
         long id,
         string targetCulture,
         long? userId = null,
@@ -505,12 +541,12 @@ public sealed class FooterService(
             var TranslationGroupId = source.TranslationGroupId ?? source.Id;
 
             var duplicate = await session.Query<FooterDocument>()
-                .AnyAsync(x =>
+                .Where(x =>
                     x.SiteId == source.SiteId &&
                     x.TranslationGroupId == TranslationGroupId &&
                     x.Culture == culture &&
-                    x.State != FooterLifecycleState.Archived,
-                    cancellationToken);
+                    x.State != FooterLifecycleState.Archived)
+                .AnyAsync(cancellationToken);
             if (duplicate)
             {
                 return Fail<FooterDocument, AeroError>(AeroError.ConflictError($"A {culture} footer translation already exists."));
@@ -520,7 +556,7 @@ public sealed class FooterService(
             var targetId = Snowflake.NewId();
             var fork = FooterCultureForker.Fork(source, sourceSnapshot, targetId, culture, userId);
 
-            session.Events.StartStream(FooterStreams.Footer(targetId), fork.Created, fork.DraftSaved);
+            session.Events.StartStream(FooterStreams.Footer(targetId), new object[] { fork.Created, fork.DraftSaved });
             await session.SaveChangesAsync(cancellationToken);
 
             var footer = FooterDocument.Create(targetId, fork.Created);
@@ -534,7 +570,7 @@ public sealed class FooterService(
         }
     }
 
-    private async Task<long> ResolveCultureVariantIdAsync(
+    private async Task<long?> ResolveCultureVariantIdAsync(
         long siteId,
         long defaultFooterId,
         string culture,
@@ -542,7 +578,14 @@ public sealed class FooterService(
     {
         var defaultFooter = await session.LoadAsync<FooterDocument>(defaultFooterId, cancellationToken);
         if (defaultFooter is null ||
-            string.Equals(defaultFooter.Culture, culture, StringComparison.OrdinalIgnoreCase) ||
+            defaultFooter.SiteId != siteId ||
+            defaultFooter.State == FooterLifecycleState.Archived ||
+            !defaultFooter.HasPublishedSnapshot)
+        {
+            return null;
+        }
+
+        if (string.Equals(defaultFooter.Culture, culture, StringComparison.OrdinalIgnoreCase) ||
             defaultFooter.TranslationGroupId is null)
         {
             return defaultFooterId;
@@ -885,3 +928,4 @@ public sealed class FooterService(
     private static string? Clean(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 }
+

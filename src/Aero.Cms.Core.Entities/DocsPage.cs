@@ -1,31 +1,80 @@
-using Aero.Cms.Abstractions.Blocks.Layout;
+using System.Text.Json.Serialization;
 using Aero.Cms.Abstractions.Enums;
 using Aero.Cms.Abstractions.Interfaces;
 using Aero.Cms.Abstractions.Models;
-using Aero.Core.Entities;
+using Aero.Core.Data;
+using AeroDB.Sable;
 
 namespace Aero.Cms.Core.Entities;
 
-public sealed class DocsPage : Entity, ISiteOwned
+/// <summary>
+/// Stores a site- and culture-specific documentation page with markdown and publication metadata.
+/// </summary>
+public sealed class DocsPage : SableDocument, IAuditable, ISiteOwned
 {
-    public long SiteId { get; set; }
-    public long? TranslationGroupId { get; set; }
-    public string Culture { get; set; } = "en-US";
-    public string Slug { get; set; } = string.Empty;
-    public string Title { get; set; } = string.Empty;
-    public string? Summary { get; set; }
-    public string? MarkdownContent { get; set; }
-    public string? SeoTitle { get; set; }
-    public string? SeoDescription { get; set; }
-    
-    public ContentPublicationState PublicationState { get; set; } = ContentPublicationState.Draft;
-    public DateTimeOffset? PublishedOn { get; set; } = null;
+        /// <summary>
+    /// Gets or sets the site identifier recorded with this page; isolation is not enforced by the entity.
+    /// </summary>
+public long SiteId { get; set; }
+        /// <summary>
+    /// Gets or sets an optional identifier grouping culture variants.
+    /// </summary>
+public long? TranslationGroupId { get; set; }
+        /// <summary>
+    /// Gets or sets the stored culture label, initialized to <c>en-US</c> without normalization.
+    /// </summary>
+public string Culture { get; set; } = "en-US";
+        /// <summary>
+    /// Gets or sets the stored route slug; validation and uniqueness are external concerns.
+    /// </summary>
+public string Slug { get; set; } = string.Empty;
+        /// <summary>
+    /// Gets or sets the required-initialized display title.
+    /// </summary>
+public string Title { get; set; } = string.Empty;
+        /// <summary>
+    /// Gets or sets optional summary text.
+    /// </summary>
+public string? Summary { get; set; }
+        /// <summary>
+    /// Gets or sets optional markdown source; rendering and sanitization are outside this entity.
+    /// </summary>
+public string? MarkdownContent { get; set; }
+        /// <summary>
+    /// Gets or sets optional SEO title metadata.
+    /// </summary>
+public string? SeoTitle { get; set; }
+        /// <summary>
+    /// Gets or sets optional SEO description metadata.
+    /// </summary>
+public string? SeoDescription { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether the published document is eligible for the site's search index.
+    /// </summary>
+    public bool IncludeInSearch { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets whether the published document may be used to ground public AI answers.
+    /// </summary>
+    public bool IncludeInPublicAi { get; set; }
+
+        /// <summary>
+    /// Gets or sets the stored publication state; changing it has no side effects here.
+    /// </summary>
+public ContentPublicationState PublicationState { get; set; } = ContentPublicationState.Draft;
+        /// <summary>
+    /// Gets or sets an optional publication timestamp; its offset is not normalized by this type.
+    /// </summary>
+public DateTimeOffset? PublishedOn { get; set; } = null;
+        /// <summary>
+    /// Gets whether the stored publication state is <c>Published</c>; no other visibility rules are evaluated.
+    /// </summary>
+    [JsonIgnore]
     public bool IsPubliclyVisible => PublicationState == ContentPublicationState.Published;
 
     /// <summary>
     /// Monotonic counter incremented on every publish.
-    /// Compared against <see cref="DocsEditorState.DraftVersion"/> in the admin
-    /// service layer to detect unpublished changes.
     /// </summary>
     public long PublishedVersion { get; set; }
 
@@ -49,23 +98,16 @@ public sealed class DocsPage : Entity, ISiteOwned
     /// </summary>
     public int Order { get; set; }
 
-    // ── Published block layout ──────────────────────────────────────────
+    // ── IAuditable ─────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Published layout manifest: regions → columns → block placements.
-    /// Built from <see cref="DocsEditorState"/> on publish.
-    /// Rendered SSR by LayoutRegionRenderer components during public page rendering.
-    /// </summary>
-    public List<LayoutRegion> LayoutRegions { get; set; } = [];
-
-    // ── Block schema versioning ─────────────────────────────────────────
-
-    /// <summary>
-    /// Tracks the block content schema version. Incremented by migration when
-    /// legacy block content is transformed into Neo blocks. Used for idempotency.
-    /// Mirroring <c>PageDocument.BlockSchemaVersion</c>.
-    /// </summary>
-    public int BlockSchemaVersion { get; set; }
+    /// <summary>Gets or sets the creation timestamp. The default is UTC, but setters do not enforce an offset.</summary>
+    public DateTimeOffset CreatedOn { get; set; } = DateTimeOffset.UtcNow;
+    /// <summary>Gets or sets the last-modified timestamp; callers and persistence conventionally use UTC, but setters do not enforce it.</summary>
+    public DateTimeOffset? ModifiedOn { get; set; }
+    /// <summary>Gets or sets the actor recorded as creating this document, when available.</summary>
+    public string? CreatedBy { get; set; }
+    /// <summary>Gets or sets the actor recorded as last modifying this document, when available.</summary>
+    public string? ModifiedBy { get; set; }
 
     // ── Mapping ──────────────────────────────────────────────────────────
 
@@ -74,6 +116,7 @@ public sealed class DocsPage : Entity, ISiteOwned
     /// message bus publishing and Orleans grain transport.
     /// Mirroring <see cref="PageDocument.ToViewModel()"/>.
     /// </summary>
+    /// <returns>A transport model containing this document's current metadata and content values.</returns>
     public DocViewModel ToViewModel() => new()
     {
         Id = Id,
@@ -86,6 +129,8 @@ public sealed class DocsPage : Entity, ISiteOwned
         MarkdownContent = MarkdownContent,
         SeoTitle = SeoTitle,
         SeoDescription = SeoDescription,
+        IncludeInSearch = IncludeInSearch,
+        IncludeInPublicAi = IncludeInPublicAi,
         PublicationState = PublicationState,
         PublishedOn = PublishedOn,
         ShowHeaderNavigation = ShowHeaderNavigation,
@@ -93,7 +138,6 @@ public sealed class DocsPage : Entity, ISiteOwned
         ParentId = ParentId,
         Order = Order,
         PublishedVersion = PublishedVersion,
-        BlockSchemaVersion = BlockSchemaVersion,
         CreatedOn = CreatedOn,
         ModifiedOn = ModifiedOn,
         CreatedBy = CreatedBy,

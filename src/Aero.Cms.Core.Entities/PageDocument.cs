@@ -1,29 +1,95 @@
 using System.Text.Json;
-using Aero.Cms.Abstractions.Blocks;
-using Aero.Cms.Abstractions.Blocks.Layout;
-using Aero.Cms.Abstractions.Blocks.Serialization;
+using System.Text.Json.Serialization;
 using Aero.Cms.Abstractions.Enums;
-using Aero.Cms.Abstractions.Events;
 using Aero.Cms.Abstractions.Interfaces;
 using Aero.Cms.Abstractions.Models;
-using Aero.Core.Entities;
-using Marten.Metadata;
+using Aero.Cms.Abstractions.Pages.Composition;
+using Aero.Cms.Abstractions.Pages.Rendering;
+using Aero.Cms.Html;
+using Aero.Core.Data;
+using AeroDB.Sable;
 
 namespace Aero.Cms.Core.Entities;
 
 
-public sealed class PageDocument : Entity, ISiteOwned, ISoftDeleted, IAuditableEntity
+/// <summary>
+/// Stores a site- and culture-specific page, its navigation metadata, and draft/public HTML snapshots.
+/// </summary>
+/// <remarks>
+/// This mutable document carries identifiers and lifecycle fields but does not itself enforce site isolation, slug
+/// normalization, hierarchy consistency, validation, or persistence. Content replacement and publication clone the
+/// supplied/current tree to avoid sharing it with the draft at that moment; <see cref="PublishedContent"/> remains
+/// publicly mutable afterwards.
+/// </remarks>
+public sealed class PageDocument : SableDocument, IAuditable, ISiteOwned, ISoftDeleted, IAuditableEntity
 {
-    public long SiteId { get; set; }
-    public long? TranslationGroupId { get; set; }
-    public long? SourcePageId { get; set; }
-    public string Culture { get; set; } = SitesModel.DefaultCultureName;
-    public PageKind Kind { get; set; } = PageKind.Standard;
-    public string Slug { get; set; } = string.Empty;
-    public string Title { get; set; } = string.Empty;
-    public string? Summary { get; set; }
-    public string? SeoTitle { get; set; }
-    public string? SeoDescription { get; set; }
+        /// <summary>
+    /// Gets or sets the site identifier recorded on this page.
+    /// </summary>
+public long SiteId { get; set; }
+        /// <summary>
+    /// Gets or sets the optional group identifier linking culture variants.
+    /// </summary>
+public long? TranslationGroupId { get; set; }
+        /// <summary>
+    /// Gets or sets the optional source-page identifier for a derived translation.
+    /// </summary>
+public long? SourcePageId { get; set; }
+        /// <summary>
+    /// Gets or sets the culture label; this type does not normalize or validate it.
+    /// </summary>
+public string Culture { get; set; } = SitesModel.DefaultCultureName;
+        /// <summary>
+    /// Gets or sets the page kind used by consuming code.
+    /// </summary>
+public PageKind Kind { get; set; } = PageKind.Standard;
+    /// <summary>
+    /// Gets or sets the stable page-rendering strategy identifier.
+    /// </summary>
+public string RendererId { get; set; } = PageRendererIds.AeroComposition;
+        /// <summary>
+    /// Gets or sets the append-only source version currently associated with the editable draft.
+    /// </summary>
+public long? DraftSourceVersionId { get; set; }
+        /// <summary>
+    /// Gets or sets the source version captured by the most recent publication.
+    /// </summary>
+public long? PublishedSourceVersionId { get; set; }
+        /// <summary>
+    /// Gets or sets the route slug; normalization and uniqueness are external concerns.
+    /// </summary>
+public string Slug { get; set; } = string.Empty;
+    /// <summary>Gets or sets the optional editable route template for this culture variant.</summary>
+    public string? DraftRouteTemplate { get; set; }
+    /// <summary>Gets or sets the route template captured by the latest publication.</summary>
+    public string? PublishedRouteTemplate { get; set; }
+        /// <summary>
+    /// Gets or sets the display title.
+    /// </summary>
+public string Title { get; set; } = string.Empty;
+        /// <summary>
+    /// Gets or sets the optional summary.
+    /// </summary>
+public string? Summary { get; set; }
+        /// <summary>
+    /// Gets or sets the optional SEO title.
+    /// </summary>
+public string? SeoTitle { get; set; }
+        /// <summary>
+    /// Gets or sets the optional SEO description.
+    /// </summary>
+public string? SeoDescription { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether the published page is eligible for the site's search index.
+    /// </summary>
+    public bool IncludeInSearch { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets whether the published page may be used to ground public AI answers.
+    /// Search inclusion is also required.
+    /// </summary>
+    public bool IncludeInPublicAi { get; set; }
 
     // ── Hierarchy ───────────────────────────────────────────────────────
 
@@ -55,44 +121,131 @@ public sealed class PageDocument : Entity, ISiteOwned, ISoftDeleted, IAuditableE
     // ── Layout ───────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Gets or sets the block-based layout regions for this page.
+    /// Gets or sets the editable HTML fragment owned by this page aggregate.
     /// </summary>
-    public List<LayoutRegion> LayoutRegions { get; set; } = [];
+    public HtmlPageContent DraftContent { get; set; } = new();
 
     /// <summary>
-    /// Gets or sets the original editor blocks used to construct this page.
-    /// Used natively by the page editor for state recovery.
+    /// Gets or sets the cloned published HTML snapshot available to public rendering.
     /// </summary>
-    public List<EditorBlock> Blocks { get; set; } = [];
+    public HtmlPageContent? PublishedContent { get; set; }
 
     /// <summary>
-    /// Maps each client-side <see cref="EditorBlock.EditorId"/> to the persisted
-    /// <see cref="BlockBase.Id"/> of the corresponding block entity.  Rebuilt by
-    /// the service layer on every save so that existing blocks are updated in-place
-    /// rather than being re-created.
+    /// Gets or sets optional typed-content meaning attached to stable nodes in <see cref="DraftContent"/>.
     /// </summary>
-    public Dictionary<string, long> BlockIdMap { get; set; } = [];
+    public PageCompositionDocument DraftComposition { get; set; } = new();
 
-    public ContentPublicationState PublicationState { get; set; } = ContentPublicationState.Draft;
-    public DateTimeOffset? PublishedOn { get; set; } = null;
+    /// <summary>
+    /// Gets or sets the published composition snapshot paired with <see cref="PublishedContent"/>.
+    /// </summary>
+    public PageCompositionDocument? PublishedComposition { get; set; }
+
+    /// <summary>
+    /// Replaces the editable draft with an independent validated snapshot.
+    /// Validation is performed by the Pages application boundary before this mutation.
+    /// </summary>
+    /// <param name="content">The non-null validated content to clone into the draft.</param>
+    /// <param name="modifiedOn">The timestamp to record as the last modification time; callers conventionally supply UTC.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="content"/> is <see langword="null"/>.</exception>
+    /// <exception cref="OverflowException">Incrementing <see cref="ContentRevision"/> exceeds <see cref="long.MaxValue"/>.</exception>
+    public void ReplaceDraftContent(HtmlPageContent content, DateTimeOffset modifiedOn)
+        => ReplaceDraftContent(content, DraftComposition, modifiedOn);
+
+    /// <summary>
+    /// Replaces the editable HTML and composition sidecar as one independent draft snapshot.
+    /// Validation is performed by the Pages application boundary before this mutation.
+    /// </summary>
+    /// <param name="content">The non-null validated HTML content.</param>
+    /// <param name="composition">The non-null validated composition sidecar.</param>
+    /// <param name="modifiedOn">The timestamp to record as the last modification time.</param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="content"/> or <paramref name="composition"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="OverflowException">Incrementing <see cref="ContentRevision"/> exceeds <see cref="long.MaxValue"/>.</exception>
+    public void ReplaceDraftContent(
+        HtmlPageContent content,
+        PageCompositionDocument composition,
+        DateTimeOffset modifiedOn)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        ArgumentNullException.ThrowIfNull(composition);
+
+        DraftContent = HtmlTreeOperations.ClonePreservingNodeIds(content);
+        DraftComposition = composition.CreateSnapshot();
+        ContentRevision = checked(ContentRevision + 1);
+        ModifiedOn = modifiedOn;
+    }
+
+    /// <summary>
+    /// Publishes an independent snapshot of the current validated draft.
+    /// </summary>
+    /// <param name="publishedOn">The timestamp to record for publication and modification; callers conventionally supply UTC.</param>
+    /// <exception cref="OverflowException">Incrementing <see cref="PublishedVersion"/> exceeds <see cref="long.MaxValue"/>.</exception>
+    public void PublishDraftContent(DateTimeOffset publishedOn)
+    {
+        PublishedContent = HtmlTreeOperations.ClonePreservingNodeIds(DraftContent);
+        PublishedComposition = DraftComposition.CreateSnapshot();
+        PublishedRouteTemplate = DraftRouteTemplate;
+        PublishedSourceVersionId = DraftSourceVersionId;
+        PublishedContentRevision = ContentRevision;
+        PublicationState = ContentPublicationState.Published;
+        PublishedOn = publishedOn;
+        PublishedVersion = checked(PublishedVersion + 1);
+        ModifiedOn = publishedOn;
+    }
+
+    /// <summary>
+    /// Removes public availability while preserving the last published snapshot.
+    /// </summary>
+    /// <param name="modifiedOn">The timestamp to record as the last modification time; callers conventionally supply UTC.</param>
+    public void UnpublishContent(DateTimeOffset modifiedOn)
+    {
+        PublicationState = ContentPublicationState.Draft;
+        PublishedOn = null;
+        ModifiedOn = modifiedOn;
+    }
+
+    /// <summary>
+    /// Latest draft content revision generated by the composition pipeline.
+    /// This is distinct from AeroDB optimistic concurrency metadata.
+    /// </summary>
+    public long ContentRevision { get; set; }
+
+    /// <summary>
+    /// Gets or sets the draft content revision captured by the most recent publication.
+    /// </summary>
+    public long PublishedContentRevision { get; set; }
+
+        /// <summary>
+    /// Gets or sets the lifecycle state used by public-visibility checks.
+    /// </summary>
+public ContentPublicationState PublicationState { get; set; } = ContentPublicationState.Draft;
+        /// <summary>
+    /// Gets or sets the timestamp assigned by <see cref="PublishDraftContent"/>; its offset is not normalized by this type.
+    /// </summary>
+public DateTimeOffset? PublishedOn { get; set; } = null;
 
     /// <summary>
     /// Monotonic counter incremented on every publish.
-    /// Compared against <see cref="PageEditorState.DraftVersion"/> in the admin
-    /// service layer to detect unpublished changes. Not compared here.
     /// </summary>
     public long PublishedVersion { get; set; }
 
-    /// <summary>
-    /// Tracks the block content schema version. Incremented by migration when
-    /// legacy block content is transformed into Neo blocks. Used for idempotency:
-    /// the migration skips pages already at the current schema version.
-    /// Default 0 means not yet migrated to any Neo block schema.
+        /// <summary>
+    /// Gets whether the page is published and not soft deleted.
     /// </summary>
-    public int BlockSchemaVersion { get; set; }
-
+    [JsonIgnore]
     public bool IsPubliclyVisible =>
         PublicationState == ContentPublicationState.Published && !Deleted;
+
+    /// <summary>
+    /// Gets whether the currently editable content or source differs from the last published snapshot.
+    /// </summary>
+    [JsonIgnore]
+    public bool HasUnpublishedChanges =>
+        PublicationState == ContentPublicationState.Published
+        && (ContentRevision != PublishedContentRevision
+            || DraftSourceVersionId != PublishedSourceVersionId
+            || !string.Equals(DraftRouteTemplate, PublishedRouteTemplate, StringComparison.Ordinal));
 
     /// <summary>
     /// Gets or sets whether this page should be displayed in the main navigation menu.
@@ -126,142 +279,46 @@ public sealed class PageDocument : Entity, ISiteOwned, ISoftDeleted, IAuditableE
     // ── Soft Delete ──────────────────────────────────────────────────────
 
     /// <summary>
-    /// <c>true</c> when the page has been soft-deleted via Marten.
-    /// Managed automatically by Marten's <c>ISoftDeleted</c> policy.
+    /// <c>true</c> when the page has been soft-deleted via AeroDB.
+    /// Managed automatically by AeroDB's <c>ISoftDeleted</c> policy.
     /// </summary>
     public bool Deleted { get; set; }
 
     /// <summary>
-    /// Timestamp of soft deletion. Managed automatically by Marten.
+    /// Timestamp of soft deletion. Managed automatically by AeroDB.
     /// </summary>
     public DateTimeOffset? DeletedAt { get; set; }
 
-    // ── Event Sourcing: Self-Aggregating Snapshot ─────────────────────
-
-    /// <summary>
-    /// Creates a new PageDocument from a PageCreated event.
-    /// The service layer computes Path and Depth before calling this.
-    /// </summary>
-    public static PageDocument Create(PageCreated e) => new()
-    {
-        SiteId = e.SiteId,
-        TranslationGroupId = e.TranslationGroupId,
-        Culture = e.Culture,
-        Title = e.Title,
-        Slug = e.Slug,
-        ParentId = e.ParentId,
-        Path = e.Path,
-        Depth = e.Depth,
-        Order = e.Order,
-        PublicationState = e.PublicationState,
-        Kind = e.Kind
-    };
-
-    public void Apply(PageContentUpdated e)
-    {
-        Title = e.Title;
-        Slug = e.Slug;
-        Summary = e.Summary;
-        SeoTitle = e.SeoTitle;
-        SeoDescription = e.SeoDescription;
-        if (e.LayoutRegions is not null) LayoutRegions = e.LayoutRegions.ToList();
-        if (e.Blocks is not null) Blocks = e.Blocks.ToList();
-        Kind = e.Kind;
-        ShowHeaderNavigation = e.ShowHeaderNavigation;
-        HeaderImageUrl = e.HeaderImageUrl;
-        HideHeader = e.HideHeader;
-        HideFooter = e.HideFooter;
-        ShowChatAgent = e.ShowChatAgent;
-        if (e.BlockIdMap is not null) BlockIdMap = new Dictionary<string, long>(e.BlockIdMap);
-        ModifiedOn = DateTimeOffset.UtcNow;
-    }
-
-    /// <summary>
-    /// Metadata-only draft save. Updates title, slug, SEO, display settings.
-    /// LayoutRegions, Blocks, and BlockIdMap deliberately NOT touched.
-    /// </summary>
-    public void Apply(PageMetadataUpdated e)
-    {
-        Title = e.Title;
-        Slug = e.Slug;
-        Summary = e.Summary;
-        SeoTitle = e.SeoTitle;
-        SeoDescription = e.SeoDescription;
-        Kind = e.Kind;
-        ShowHeaderNavigation = e.ShowHeaderNavigation;
-        HeaderImageUrl = e.HeaderImageUrl;
-        HideHeader = e.HideHeader;
-        HideFooter = e.HideFooter;
-        ShowChatAgent = e.ShowChatAgent;
-        ModifiedOn = DateTimeOffset.UtcNow;
-        // ── LayoutRegions, Blocks, BlockIdMap: intentionally absent ─────────
-        // Publish path owns LayoutRegions. Block state lives in PageEditorState.
-    }
-
-    public void Apply(PagePublished e)
-    {
-        PublicationState = ContentPublicationState.Published;
-        PublishedOn = DateTimeOffset.UtcNow;
-
-        // Bump version: use the computed version from the event when available,
-        // otherwise increment locally (backward compat with old marker events).
-        PublishedVersion = e.Version > 0 ? e.Version : PublishedVersion + 1;
-
-        // Write layout manifest only when the event carries one.
-        if (e.LayoutRegions is not null)
-            LayoutRegions = e.LayoutRegions.ToList();
-    }
-
-    public void Apply(PageArchived _) =>
-        PublicationState = ContentPublicationState.Archived;
-
-    public void Apply(PageStateChanged e)
-    {
-        PublicationState = e.NewState;
-        if (e.NewState == ContentPublicationState.Published)
-        {
-            PublishedOn = DateTimeOffset.UtcNow;
-        }
-        else if (e.NewState == ContentPublicationState.Draft)
-        {
-            PublishedOn = null;
-        }
-    }
-
-    public void Apply(PageDeleted _) =>
-        Deleted = true;
-
-    public void Apply(PageRestored _) =>
-        Deleted = false;
-
-    public void Apply(PageMoved e)
-    {
-        ParentId = e.NewParentId;
-        Path = e.NewPath;
-        Depth = e.NewDepth;
-        Order = e.NewOrder;
-    }
-
-    public void Apply(PageVisibilityChanged e)
-    {
-        IsHidden = e.IsHidden;
-        ShowInNavMenu = e.ShowInNavMenu;
-    }
+    // IAuditable
+    /// <summary>Gets or sets the creation timestamp. The default is UTC, but setters do not enforce an offset.</summary>
+    public DateTimeOffset CreatedOn { get; set; } = DateTimeOffset.UtcNow;
+    /// <summary>Gets or sets the last-modified timestamp; callers and persistence conventionally use UTC, but setters do not enforce it.</summary>
+    public DateTimeOffset? ModifiedOn { get; set; }
+    /// <summary>Gets or sets the actor recorded as creating this document, when available.</summary>
+    public string? CreatedBy { get; set; }
+    /// <summary>Gets or sets the actor recorded as last modifying this document, when available.</summary>
+    public string? ModifiedBy { get; set; }
 
     /// <summary>
     /// Maps this document to a <see cref="PageViewModel"/> for Wolverine
     /// message bus publishing.  Avoids exposing the internal PageDocument
     /// type to downstream consumers.
     /// </summary>
+    /// <returns>A transport model containing page metadata and serialized draft and published content snapshots.</returns>
     public PageViewModel ToViewModel() => new()
     {
         Id = Id,
         Title = Title,
         Slug = Slug,
+        RouteTemplate = DraftRouteTemplate,
+        PublishedRouteTemplate = PublishedRouteTemplate,
         Kind = Kind,
+        RendererId = PageRendererIds.NormalizeOrDefault(RendererId),
         Summary = Summary,
         SeoTitle = SeoTitle,
         SeoDescription = SeoDescription,
+        IncludeInSearch = IncludeInSearch,
+        IncludeInPublicAi = IncludeInPublicAi,
         PublishedOn = PublishedOn,
         IsPublished = PublicationState == ContentPublicationState.Published,
         PublicationState = PublicationState,
@@ -277,11 +334,19 @@ public sealed class PageDocument : Entity, ISiteOwned, ISoftDeleted, IAuditableE
         ShowHeaderNavigation = ShowHeaderNavigation,
         HideFooter = HideFooter,
         ShowChatAgent = ShowChatAgent,
-        LayoutRegionsJson = LayoutRegions is { Count: > 0 }
-            ? JsonSerializer.Serialize(LayoutRegions, BlockJsonContext.Default.Options)
-            : null,
-        EditorBlocksJson = Blocks is { Count: > 0 }
-            ? JsonSerializer.Serialize(Blocks, BlockJsonContext.Default.Options)
-            : null
+        ContentRevision = ContentRevision,
+        HasUnpublishedChanges = HasUnpublishedChanges,
+        DraftContentJson = JsonSerializer.Serialize(DraftContent, HtmlJsonContext.Default.HtmlPageContent),
+        PublishedContentJson = PublishedContent is null
+            ? null
+            : JsonSerializer.Serialize(PublishedContent, HtmlJsonContext.Default.HtmlPageContent),
+        DraftCompositionJson = JsonSerializer.Serialize(
+            DraftComposition,
+            PageCompositionJsonContext.Default.PageCompositionDocument),
+        PublishedCompositionJson = PublishedComposition is null
+            ? null
+            : JsonSerializer.Serialize(
+                PublishedComposition,
+                PageCompositionJsonContext.Default.PageCompositionDocument)
     };
 }

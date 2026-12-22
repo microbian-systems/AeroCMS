@@ -1,8 +1,12 @@
 using System.Globalization;
+using Aero.Cms.Abstractions.Ai;
 using Aero.Cms.Abstractions.Enums;
 using Aero.Cms.Abstractions.Http.Clients;
 using Aero.Cms.Abstractions.Interfaces;
 using Aero.Cms.Abstractions.Models;
+using Aero.Cms.Shared.Components.MarkdownEditor;
+using Aero.Cms.Shared.Localization;
+using Aero.Cms.Shared.Services;
 using Aero.Core;
 using Aero.Core.Railway;
 using Microsoft.AspNetCore.Components;
@@ -11,41 +15,111 @@ using Radzen;
 
 namespace Aero.Cms.Shared.Pages.Manager.DocsEditor;
 
+/// <summary>
+/// Represents a class for DocsEditor.
+/// </summary>
 public partial class DocsEditor
 {
-    [Parameter] public long SpaceId { get; set; }
-    [Parameter] public long? SectionId { get; set; }
+        /// <summary>
+    /// Gets or sets the Space Id.
+    /// </summary>
+[Parameter] public long SpaceId { get; set; }
+        /// <summary>
+    /// Gets or sets the Section Id.
+    /// </summary>
+[Parameter] public long? SectionId { get; set; }
 
     [Inject] private IDocsHttpClient DocsClient { get; set; } = default!;
+    [Inject] private IAiHttpClient AiClient { get; set; } = default!;
     [Inject] private ISitesHttpClient SitesClient { get; set; } = default!;
     [Inject] private ICurrentSiteAccessor CurrentSiteAccessor { get; set; } = default!;
     [Inject] private NavigationManager Navigation { get; set; } = default!;
     [Inject] private DialogService DialogService { get; set; } = default!;
     [Inject] private IStringLocalizer<Aero.Cms.Shared.Localization.ManagerResource> L { get; set; } = default!;
+    [Inject] private ManagerAssistantState ManagerAssistantState { get; set; } = default!;
 
-    protected DocsDetail? Space { get; private set; }
-    protected DocsDetail? Current { get; private set; }
-    protected IReadOnlyList<OutlineNode> Outline { get; private set; } = [];
-    protected IReadOnlyList<OutlineNode> VisibleOutline => GetVisibleOutline();
-    protected IReadOnlyList<ParentOption> ParentOptions { get; private set; } = [];
-    protected OutlineNode? SelectedNode { get; private set; }
-    protected string ActiveTab { get; set; } = "content";
-    protected bool PreviewMode { get; set; }
-    protected bool HasUnpublishedChanges { get; private set; }
-    protected bool IsEditingSpaceRoot => Current?.Id == Space?.Id;
-    protected string ParentSelectValue => Current?.ParentId?.ToString() ?? string.Empty;
-    protected SiteViewModel? CurrentSite { get; private set; }
-    protected IReadOnlyList<DocsDetail> DocCultureVariants { get; private set; } = [];
-    protected string SelectedTranslationCulture { get; set; } = string.Empty;
-    protected string TranslationSlug { get; set; } = string.Empty;
-    protected bool IsLoadingTranslations { get; private set; }
-    protected bool IsCreatingTranslation { get; private set; }
-    protected IReadOnlyList<string> SupportedCultures =>
+        /// <summary>
+    /// Gets or sets the Space.
+    /// </summary>
+protected DocsDetail? Space { get; private set; }
+        /// <summary>
+    /// Gets or sets the Current.
+    /// </summary>
+protected DocsDetail? Current { get; private set; }
+        /// <summary>
+    /// Gets or sets the Outline.
+    /// </summary>
+protected IReadOnlyList<OutlineNode> Outline { get; private set; } = [];
+        /// <summary>
+    /// Gets or sets the Visible Outline.
+    /// </summary>
+protected IReadOnlyList<OutlineNode> VisibleOutline => GetVisibleOutline();
+        /// <summary>
+    /// Gets or sets the Parent Options.
+    /// </summary>
+protected IReadOnlyList<ParentOption> ParentOptions { get; private set; } = [];
+        /// <summary>
+    /// Gets or sets the Selected Node.
+    /// </summary>
+protected OutlineNode? SelectedNode { get; private set; }
+        /// <summary>
+    /// Gets or sets the Active Tab.
+    /// </summary>
+protected string ActiveTab { get; set; } = "content";
+    /// <summary>Gets or sets the active document inspector panel.</summary>
+    protected string InspectorTab { get; set; } = "structure";
+        /// <summary>
+    /// Gets or sets the Preview Mode.
+    /// </summary>
+protected bool PreviewMode { get; set; }
+        /// <summary>
+    /// Gets or sets the Has Unpublished Changes.
+    /// </summary>
+protected bool HasUnpublishedChanges { get; private set; }
+        /// <summary>
+    /// Gets or sets the Is Editing Space Root.
+    /// </summary>
+protected bool IsEditingSpaceRoot => Current?.Id == Space?.Id;
+        /// <summary>
+    /// Gets or sets the Parent Select Value.
+    /// </summary>
+protected string ParentSelectValue => Current?.ParentId?.ToString() ?? string.Empty;
+        /// <summary>
+    /// Gets or sets the Current Site.
+    /// </summary>
+protected SiteViewModel? CurrentSite { get; private set; }
+        /// <summary>
+    /// Gets or sets the Doc Culture Variants.
+    /// </summary>
+protected IReadOnlyList<DocsDetail> DocCultureVariants { get; private set; } = [];
+        /// <summary>
+    /// Gets or sets the Selected Translation Culture.
+    /// </summary>
+protected string SelectedTranslationCulture { get; set; } = string.Empty;
+        /// <summary>
+    /// Gets or sets the Translation Slug.
+    /// </summary>
+protected string TranslationSlug { get; set; } = string.Empty;
+        /// <summary>
+    /// Gets or sets the Is Loading Translations.
+    /// </summary>
+protected bool IsLoadingTranslations { get; private set; }
+        /// <summary>
+    /// Gets or sets the Is Creating Translation.
+    /// </summary>
+protected bool IsCreatingTranslation { get; private set; }
+        /// <summary>
+    /// Gets or sets the Supported Cultures.
+    /// </summary>
+protected IReadOnlyList<string> SupportedCultures =>
         CurrentSite?.SupportedCultures is { Count: > 0 } cultures
             ? cultures
             : [Current?.Culture ?? Space?.Culture ?? CurrentSite?.DefaultCulture ?? "en-US"];
 
-    protected IEnumerable<string> AvailableTranslationCultures =>
+        /// <summary>
+    /// Gets or sets the Available Translation Cultures.
+    /// </summary>
+protected IEnumerable<string> AvailableTranslationCultures =>
         SupportedCultures
             .Select(NormalizeCultureName)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -60,9 +134,24 @@ public partial class DocsEditor
     private bool _multiSelect;
     private string _outlineSearch = string.Empty;
     private long? _loadedParentId;
+    private long _previewRefreshVersion;
+    private AeroMarkdownEditor? _markdownEditor;
+    private bool _aiAvailabilityResolved;
+    private bool _docsAiEnabled;
     private readonly HashSet<long> _selectedIds = [];
 
-    protected override async Task OnParametersSetAsync()
+    /// <summary>Gets whether the streaming manager assistant is available to the Docs editor.</summary>
+    protected bool DocsAiEnabled => _aiAvailabilityResolved && _docsAiEnabled;
+
+    /// <summary>Gets the disabled-state explanation for the Docs AI action.</summary>
+    protected string DocsAiUnavailableMessage => _aiAvailabilityResolved
+        ? "Configure and enable an AI provider before enhancing documentation."
+        : "Checking AI availability…";
+
+        /// <summary>
+    /// OnParametersSetAsync method.
+    /// </summary>
+protected override async Task OnParametersSetAsync()
     {
         await LoadAsync();
     }
@@ -72,6 +161,11 @@ public partial class DocsEditor
         _isLoading = true;
         try
         {
+            if (!_aiAvailabilityResolved)
+            {
+                await LoadAiAvailabilityAsync();
+            }
+
             CurrentSite ??= await ResolveCurrentSiteAsync();
             var allResult = await DocsClient.GetAllAsync();
             if (allResult is Result<IReadOnlyList<DocsSummary>, AeroError>.Ok allOk)
@@ -110,6 +204,33 @@ public partial class DocsEditor
         {
             _isLoading = false;
         }
+    }
+
+    private async Task LoadAiAvailabilityAsync()
+    {
+        try
+        {
+            var settingsResult = await AiClient.GetSettingsAsync();
+            var providersResult = await AiClient.GetProviderOptionsAsync();
+            _docsAiEnabled =
+                settingsResult is Result<AiSettingsConfiguration, AeroError>.Ok { Value.Enabled: true }
+                && providersResult is Result<IReadOnlyList<AiProviderOption>, AeroError>.Ok { Value.Count: > 0 };
+        }
+        finally
+        {
+            _aiAvailabilityResolved = true;
+        }
+    }
+
+    /// <summary>Opens the existing POST-SSE manager assistant from the Docs Markdown toolbar.</summary>
+    protected Task OpenDocsAiAsync()
+    {
+        if (DocsAiEnabled)
+        {
+            ManagerAssistantState.Toggle();
+        }
+
+        return Task.CompletedTask;
     }
 
     private async Task<DocsDetail?> LoadDetailAsync(long id)
@@ -282,17 +403,25 @@ public partial class DocsEditor
         }
     }
 
-    private async Task SaveCurrentAsync()
+    private async Task SaveCurrentFromUiAsync()
+        => _ = await SaveCurrentAsync();
+
+    private async Task<bool> SaveCurrentAsync()
     {
         if (Current is null)
         {
-            return;
+            return false;
+        }
+
+        if (!await SynchronizeMarkdownEditorAsync())
+        {
+            return false;
         }
 
         if (string.IsNullOrWhiteSpace(Current.Title) || string.IsNullOrWhiteSpace(Current.Slug))
         {
             NotifyError("Missing fields", "Title and slug are required.");
-            return;
+            return false;
         }
 
         _isSaving = true;
@@ -304,7 +433,7 @@ public partial class DocsEditor
                 if (page.ParentId is null)
                 {
                     NotifyError("Missing parent", "Sections must stay inside the current docs space.");
-                    return;
+                    return false;
                 }
 
                 var moveResult = await DocsClient.MoveAsync(SpaceId, page.Id, new DocsMoveRequest(page.ParentId.Value, page.Order));
@@ -315,7 +444,7 @@ public partial class DocsEditor
                 else if (moveResult is Result<DocsDetail, AeroError>.Failure moveFailure)
                 {
                     NotifyError("Move failed", moveFailure.Error.ToString());
-                    return;
+                    return false;
                 }
             }
 
@@ -325,7 +454,7 @@ public partial class DocsEditor
                 Current = ok.Value;
                 NotificationService.Notify(NotificationSeverity.Success, "Saved", ok.Value.Title);
                 await LoadAsync();
-                return;
+                return true;
             }
 
             if (result is Result<DocsDetail, AeroError>.Failure failure)
@@ -337,6 +466,8 @@ public partial class DocsEditor
         {
             _isSaving = false;
         }
+
+        return false;
     }
 
     private async Task LoadDocTranslationsAsync()
@@ -364,7 +495,10 @@ public partial class DocsEditor
         }
     }
 
-    protected async Task CreateTranslationAsync()
+        /// <summary>
+    /// CreateTranslationAsync method.
+    /// </summary>
+protected async Task CreateTranslationAsync()
     {
         if (Current is null || IsCreatingTranslation)
         {
@@ -416,7 +550,10 @@ public partial class DocsEditor
         }
     }
 
-    protected void OpenTranslation(long docId)
+        /// <summary>
+    /// OpenTranslation method.
+    /// </summary>
+protected void OpenTranslation(long docId)
         => Navigation.NavigateTo($"/manager/docs/{SpaceId}/sections/{docId}");
 
     private async Task PublishCurrentAsync()
@@ -428,7 +565,10 @@ public partial class DocsEditor
 
         if (_dirty)
         {
-            await SaveCurrentAsync();
+            if (!await SaveCurrentAsync())
+            {
+                return;
+            }
         }
 
         var result = await DocsClient.PublishAsync(Current.Id);
@@ -517,8 +657,16 @@ public partial class DocsEditor
             return;
         }
 
+        if ((SelectedNode?.ChildCount ?? 0) > 0)
+        {
+            NotifyError(
+                "Section has children",
+                "Move or delete the child sections before deleting this section.");
+            return;
+        }
+
         var confirmed = await DialogService.Confirm(
-            $"Delete '{Current.Title}' and any child sections?",
+            $"Delete '{Current.Title}'?",
             "Delete section",
             new ConfirmOptions { OkButtonText = "Delete", CancelButtonText = "Cancel" });
 
@@ -544,7 +692,8 @@ public partial class DocsEditor
     private void EditNodeAttributes(OutlineNode node)
     {
         SelectNode(node);
-        ActiveTab = "attributes";
+        ActiveTab = "content";
+        InspectorTab = "attributes";
         PreviewMode = false;
     }
 
@@ -609,8 +758,17 @@ public partial class DocsEditor
             return;
         }
 
+        var node = Outline.FirstOrDefault(item => item.Id == nodeId);
+        if ((node?.ChildCount ?? 0) > 0)
+        {
+            NotifyError(
+                "Section has children",
+                "Move or delete the child sections before deleting this section.");
+            return;
+        }
+
         var confirmed = await DialogService.Confirm(
-            $"Delete '{detail.Title}' and any child sections?",
+            $"Delete '{detail.Title}'?",
             "Delete section",
             new ConfirmOptions { OkButtonText = "Delete", CancelButtonText = "Cancel" });
 
@@ -646,7 +804,11 @@ public partial class DocsEditor
 
     private async Task DeleteSelectedAsync()
     {
-        var ids = _selectedIds.Where(id => id != SpaceId).ToList();
+        var ids = Outline
+            .Where(node => node.Id != SpaceId && _selectedIds.Contains(node.Id))
+            .OrderByDescending(node => node.Depth)
+            .Select(node => node.Id)
+            .ToList();
         if (ids.Count == 0)
         {
             return;
@@ -693,10 +855,27 @@ public partial class DocsEditor
         Navigation.NavigateTo("/manager/docs");
     }
 
-    private void TogglePreview()
+    private async Task TogglePreviewAsync()
     {
-        PreviewMode = !PreviewMode;
-        ActiveTab = PreviewMode ? "preview" : "content";
+        if (PreviewMode)
+        {
+            await ClosePreviewAsync();
+            return;
+        }
+
+        if (!await SynchronizeMarkdownEditorAsync())
+            return;
+
+        _previewRefreshVersion++;
+        PreviewMode = true;
+        ActiveTab = "preview";
+    }
+
+    private Task ClosePreviewAsync()
+    {
+        PreviewMode = false;
+        ActiveTab = "content";
+        return Task.CompletedTask;
     }
 
     private void ToggleMultiSelect(ChangeEventArgs args)
@@ -740,9 +919,43 @@ public partial class DocsEditor
         UpdateCurrent(current => current.Slug = args.Value?.ToString() ?? string.Empty);
     }
 
-    private void OnMarkdownChanged(ChangeEventArgs args)
+    private Task OnMarkdownEditorContentChanged()
     {
-        UpdateCurrent(current => current.MarkdownContent = args.Value?.ToString());
+        _dirty = true;
+        HasUnpublishedChanges = true;
+        return Task.CompletedTask;
+    }
+
+    private Task OnMarkdownEditorSynchronized(string markdown)
+    {
+        if (Current is not null
+            && !string.Equals(Current.MarkdownContent, markdown, StringComparison.Ordinal))
+        {
+            UpdateCurrent(current => current.MarkdownContent = markdown);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private async Task<bool> SynchronizeMarkdownEditorAsync()
+    {
+        if (_markdownEditor is null)
+        {
+            return true;
+        }
+
+        var result = await _markdownEditor.SynchronizeAsync();
+        if (result is Result<string>.Ok)
+        {
+            return true;
+        }
+
+        if (result is Result<string>.Failure failure)
+        {
+            NotifyError("Markdown could not be synchronized", failure.Error.ToString());
+        }
+
+        return false;
     }
 
     private void OnOrderChanged(ChangeEventArgs args)
@@ -910,7 +1123,10 @@ public partial class DocsEditor
         ActiveTab = "content";
     }
 
-    protected string NodeClass(OutlineNode node)
+        /// <summary>
+    /// NodeClass method.
+    /// </summary>
+protected string NodeClass(OutlineNode node)
     {
         var classes = "pe-doc-tree-node";
         if (node.Id == Current?.Id)
@@ -926,19 +1142,69 @@ public partial class DocsEditor
         return classes;
     }
 
-    protected string TabClass(string tab)
+        /// <summary>
+    /// TabClass method.
+    /// </summary>
+protected string TabClass(string tab)
         => ActiveTab == tab ? "active" : string.Empty;
 
-    protected string StatusClass(ContentPublicationState state)
+    /// <summary>Returns the active class for an inspector tab.</summary>
+    protected string InspectorTabClass(string tab)
+        => InspectorTab == tab ? "active" : string.Empty;
+
+        /// <summary>
+    /// StatusClass method.
+    /// </summary>
+protected string StatusClass(ContentPublicationState state)
         => state == ContentPublicationState.Published
             ? "pe-doc-status published"
             : "pe-doc-status draft";
 
-    protected bool IsSpaceNode(OutlineNode node)
+        /// <summary>
+    /// IsSpaceNode method.
+    /// </summary>
+protected bool IsSpaceNode(OutlineNode node)
         => node.Id == SpaceId;
 
-    protected string PublicUrl(DocsDetail doc)
-        => $"/docs/{doc.Slug}";
+        /// <summary>
+    /// PublicUrl method.
+    /// </summary>
+protected string PublicUrl(DocsDetail doc)
+        => AeroCultureRoute.BuildCulturePath(doc.Culture, doc.Slug);
+
+    /// <summary>
+    /// Gets the full-site, authenticated draft URL displayed by the shared preview overlay.
+    /// </summary>
+protected string? PreviewFrameUrl => Current is null
+        ? null
+        : BuildAbsoluteUrl(
+            $"_cms/preview/docs/drafts/{Current.Id}?previewVersion={_previewRefreshVersion}",
+            ResolvePreviewBaseUri(CurrentSite));
+
+    private string BuildAbsoluteUrl(string relativeUrl, string? baseUri = null)
+        => new Uri(new Uri(baseUri ?? Navigation.BaseUri), relativeUrl.TrimStart('/')).ToString();
+
+    private string? ResolvePreviewBaseUri(SiteViewModel? site)
+    {
+        var host = site?.PrimaryHost;
+        if (string.IsNullOrWhiteSpace(host))
+            host = site?.Hosts?.FirstOrDefault(static candidate => !string.IsNullOrWhiteSpace(candidate));
+
+        if (string.IsNullOrWhiteSpace(host))
+            return null;
+
+        host = host.Trim().TrimEnd('/');
+        var currentUri = new Uri(Navigation.BaseUri);
+        var siteUri = Uri.TryCreate(host, UriKind.Absolute, out var absoluteUri)
+            ? absoluteUri
+            : new Uri($"{currentUri.Scheme}://{host}");
+
+        if (siteUri.Port != currentUri.Port)
+            siteUri = new UriBuilder(siteUri) { Port = currentUri.Port }.Uri;
+
+        var resolved = siteUri.ToString();
+        return resolved.EndsWith("/", StringComparison.Ordinal) ? resolved : $"{resolved}/";
+    }
 
     private async Task<SiteViewModel?> ResolveCurrentSiteAsync()
     {
@@ -958,7 +1224,10 @@ public partial class DocsEditor
         TranslationSlug = string.Empty;
     }
 
-    protected static string FormatCulture(string? culture)
+        /// <summary>
+    /// FormatCulture method.
+    /// </summary>
+protected static string FormatCulture(string? culture)
     {
         var normalized = NormalizeCultureName(culture);
         try
@@ -1074,32 +1343,106 @@ public partial class DocsEditor
         });
     }
 
-    protected sealed record OutlineNode(long Id, string Title, string Slug, int Depth, int ChildCount);
-    protected sealed record ParentOption(string Id, string Label);
+        /// <summary>
+    /// Represents a record for OutlineNode.
+    /// </summary>
+protected sealed record OutlineNode(long Id, string Title, string Slug, int Depth, int ChildCount);
+        /// <summary>
+    /// Represents a record for ParentOption.
+    /// </summary>
+protected sealed record ParentOption(string Id, string Label);
 
     private sealed class MutableDoc
     {
-        public long Id { get; set; }
-        public string Title { get; set; } = string.Empty;
-        public string Slug { get; set; } = string.Empty;
-        public string? Summary { get; set; }
-        public string? MarkdownContent { get; set; }
-        public string? SeoTitle { get; set; }
-        public string? SeoDescription { get; set; }
-        public long? ParentId { get; set; }
-        public int Order { get; set; }
-        public ContentPublicationState PublicationState { get; set; }
-        public DateTimeOffset? PublishedOn { get; set; }
-        public bool ShowHeaderNavigation { get; set; }
-        public string? HeaderImageUrl { get; set; }
-        public DateTimeOffset CreatedOn { get; set; }
-        public DateTimeOffset? ModifiedOn { get; set; }
-        public long PublishedVersion { get; set; }
-        public long DraftVersion { get; set; }
-        public string Culture { get; set; } = "en-US";
-        public long? TranslationGroupId { get; set; }
+                /// <summary>
+        /// Gets or sets the Id.
+        /// </summary>
+public long Id { get; set; }
+                /// <summary>
+        /// Gets or sets the Title.
+        /// </summary>
+public string Title { get; set; } = string.Empty;
+                /// <summary>
+        /// Gets or sets the Slug.
+        /// </summary>
+public string Slug { get; set; } = string.Empty;
+                /// <summary>
+        /// Gets or sets the Summary.
+        /// </summary>
+public string? Summary { get; set; }
+                /// <summary>
+        /// Gets or sets the Markdown Content.
+        /// </summary>
+public string? MarkdownContent { get; set; }
+                /// <summary>
+        /// Gets or sets the Seo Title.
+        /// </summary>
+public string? SeoTitle { get; set; }
+                /// <summary>
+        /// Gets or sets the Seo Description.
+        /// </summary>
+public string? SeoDescription { get; set; }
+                /// <summary>
+        /// Gets or sets whether the published document is eligible for site search.
+        /// </summary>
+public bool IncludeInSearch { get; set; } = true;
+                /// <summary>
+        /// Gets or sets whether the published document may ground public AI answers.
+        /// </summary>
+public bool IncludeInPublicAi { get; set; }
+                /// <summary>
+        /// Gets or sets the Parent Id.
+        /// </summary>
+public long? ParentId { get; set; }
+                /// <summary>
+        /// Gets or sets the Order.
+        /// </summary>
+public int Order { get; set; }
+                /// <summary>
+        /// Gets or sets the Publication State.
+        /// </summary>
+public ContentPublicationState PublicationState { get; set; }
+                /// <summary>
+        /// Gets or sets the Published On.
+        /// </summary>
+public DateTimeOffset? PublishedOn { get; set; }
+                /// <summary>
+        /// Gets or sets the Show Header Navigation.
+        /// </summary>
+public bool ShowHeaderNavigation { get; set; }
+                /// <summary>
+        /// Gets or sets the Header Image Url.
+        /// </summary>
+public string? HeaderImageUrl { get; set; }
+                /// <summary>
+        /// Gets or sets the Created On.
+        /// </summary>
+public DateTimeOffset CreatedOn { get; set; }
+                /// <summary>
+        /// Gets or sets the Modified On.
+        /// </summary>
+public DateTimeOffset? ModifiedOn { get; set; }
+                /// <summary>
+        /// Gets or sets the Published Version.
+        /// </summary>
+public long PublishedVersion { get; set; }
+                /// <summary>
+        /// Gets or sets the Draft Version.
+        /// </summary>
+public long DraftVersion { get; set; }
+                /// <summary>
+        /// Gets or sets the Culture.
+        /// </summary>
+public string Culture { get; set; } = "en-US";
+                /// <summary>
+        /// Gets or sets the Translation Group Id.
+        /// </summary>
+public long? TranslationGroupId { get; set; }
 
-        public static MutableDoc From(DocsDetail detail)
+                /// <summary>
+        /// From method.
+        /// </summary>
+public static MutableDoc From(DocsDetail detail)
             => new()
             {
                 Id = detail.Id,
@@ -1109,6 +1452,8 @@ public partial class DocsEditor
                 MarkdownContent = detail.MarkdownContent,
                 SeoTitle = detail.SeoTitle,
                 SeoDescription = detail.SeoDescription,
+                IncludeInSearch = detail.IncludeInSearch,
+                IncludeInPublicAi = detail.IncludeInPublicAi,
                 ParentId = detail.ParentId,
                 Order = detail.Order,
                 PublicationState = detail.PublicationState,
@@ -1123,7 +1468,10 @@ public partial class DocsEditor
                 TranslationGroupId = detail.TranslationGroupId
             };
 
-        public DocsDetail ToDetail()
+                /// <summary>
+        /// ToDetail method.
+        /// </summary>
+public DocsDetail ToDetail()
             => new(
                 Id,
                 Title,
@@ -1143,6 +1491,8 @@ public partial class DocsEditor
                 PublishedVersion,
                 DraftVersion,
                 Culture,
-                TranslationGroupId);
+                TranslationGroupId,
+                IncludeInSearch,
+                IncludeInPublicAi);
     }
 }

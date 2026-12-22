@@ -1,35 +1,34 @@
 using System.Text;
 using System.Text.RegularExpressions;
-using Microsoft.Extensions.Localization;
 using System.Text.Json;
+using Microsoft.Extensions.Localization;
 using System.Globalization;
-using Aero.Cms.Abstractions.Blocks;
-using Aero.Cms.Abstractions.Blocks.Editor;
-using Aero.Cms.Abstractions.Blocks.Common;
-using Aero.Cms.Abstractions.Blocks.Layout;
-using Aero.Cms.Abstractions.Blocks.Neo;
 using Microsoft.AspNetCore.Components;
-using Microsoft.AspNetCore.Components.Web;
-using Microsoft.JSInterop;
 using Aero.Core;
-using Aero.Core.Security;
 using Aero.Cms.Abstractions.Interfaces;
 using Aero.Cms.Abstractions.Http.Clients;
+using Aero.Cms.Abstractions.Http;
 using Aero.Cms.Abstractions.Models;
 
 using Aero.Core.Railway;
 using CmsPageDetail = Aero.Cms.Abstractions.Http.Clients.PageDetail;
 using Aero.Cms.Abstractions.Enums;
 using Aero.Cms.Shared.Services;
-using Aero.Cms.Shared.Pages.Manager.PageEditor.Definitions;
 using Aero.Cms.Shared.Pages.Manager.PageTree;
 using Radzen;
-using NeoUI.Blazor.Primitives;
-using PageEditorCatalog = Aero.Cms.Shared.Pages.Manager.PageEditor.Catalog;
+using Aero.Cms.Html;
+using Aero.Cms.Shared.Pages.Manager.PageEditor.LivingStandard;
+using Aero.Cms.Abstractions.Media;
+using Aero.Cms.Abstractions.Pages.Composition;
+using Aero.Cms.Abstractions.Pages.Rendering;
+using Aero.Cms.Abstractions.Ai;
 
 namespace Aero.Cms.Shared.Pages.Manager.PageEditor;
 
-public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallbacks
+/// <summary>
+/// Represents a class for PageEditor.
+/// </summary>
+public partial class PageEditor : ComponentBase, IAsyncDisposable
 {
     // ──────────────────────────────────────────────────────────
     // Parameters
@@ -38,112 +37,444 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
     /// <summary>Optional ID of an existing page to edit.</summary>
     [Parameter] public long? Id { get; set; }
 
-    [Inject] protected IDocsHttpClient DocsClient { get; set; } = default!;
-    [Inject] protected IPagesHttpClient PagesClient { get; set; } = default!;
-    [Inject] protected IMediaHttpClient MediaClient { get; set; } = default!;
-    [Inject] protected IBlogHttpClient BlogClient { get; set; } = default!;
-    [Inject] protected ICategoriesHttpClient CategoriesClient { get; set; } = default!;
-    [Inject] protected ITagsHttpClient TagsClient { get; set; } = default!;
-    [Inject] protected IUsersHttpClient UsersClient { get; set; } = default!;
+        /// <summary>
+    /// Gets or sets the Pages Client.
+    /// </summary>
+[Inject] protected IPagesHttpClient PagesClient { get; set; } = default!;
+    /// <summary>Gets or sets the server-side preview client.</summary>
     [Inject] protected IPreviewHttpClient PreviewClient { get; set; } = default!;
-    [Inject] protected ISitesHttpClient SitesClient { get; set; } = default!;
-    [Inject] protected ICurrentSiteAccessor CurrentSiteAccessor { get; set; } = default!;
-    [Inject] protected AdminStateContainer AdminState { get; set; } = default!;
-    [Inject] protected NavigationManager NavManager { get; set; } = default!;
-    [Inject] protected IJSRuntime JSRuntime { get; set; } = default!;
-    [Inject] protected IHtmlSanitizer HtmlSanitizer { get; set; } = default!;
-    [Inject] protected Catalog.INeoEditorCatalogProvider Catalog { get; set; } = default!;
-    [Inject] protected IEnumerable<IPageEditorBlockProvider> PageEditorBlockProviders { get; set; } = [];
-    [Inject] protected DialogService DialogService { get; set; } = default!;
+        /// <summary>
+    /// Gets or sets the Sites Client.
+    /// </summary>
+[Inject] protected ISitesHttpClient SitesClient { get; set; } = default!;
+        /// <summary>
+    /// Gets or sets the Current Site Accessor.
+    /// </summary>
+[Inject] protected ICurrentSiteAccessor CurrentSiteAccessor { get; set; } = default!;
+        /// <summary>
+    /// Gets or sets the Admin State.
+    /// </summary>
+[Inject] protected AdminStateContainer AdminState { get; set; } = default!;
+        /// <summary>
+    /// Gets or sets the Admin Storage.
+    /// </summary>
+[Inject] protected Aero.Cms.Contracts.Abstractions.IAdminStorage AdminStorage { get; set; } = default!;
+        /// <summary>
+    /// Gets or sets the Nav Manager.
+    /// </summary>
+[Inject] protected NavigationManager NavManager { get; set; } = default!;
+        /// <summary>
+    /// Gets or sets the Dialog Service.
+    /// </summary>
+[Inject] protected DialogService DialogService { get; set; } = default!;
+    [Inject] protected IAiHttpClient AiClient { get; set; } = default!;
+    [Inject] protected ManagerAssistantState ManagerAssistantState { get; set; } = default!;
     [Inject] private IStringLocalizer<Aero.Cms.Shared.Localization.ManagerResource> L { get; set; } = default!;
 
     // ──────────────────────────────────────────────────────────
     // State  (mirrors Alpine.js cmsEditor() properties)
     // ──────────────────────────────────────────────────────────
 
-    protected string PageTitle    { get; set; } = "Homepage";
-    protected string LastSaved    { get; set; } = "Never";
-    protected string Author       { get; set; } = "Admin";
+        /// <summary>
+    /// Gets or sets the Page Title.
+    /// </summary>
+protected string PageTitle    { get; set; } = "New Page";
+        /// <summary>
+    /// Gets or sets the Last Saved.
+    /// </summary>
+protected string LastSaved    { get; set; } = "Never";
+        /// <summary>
+    /// Gets or sets the Author.
+    /// </summary>
+protected string Author       { get; set; } = "Admin";
 
-    // Block list
-    protected List<EditorBlock> Blocks { get; set; } = [];
+    private static readonly HtmlElementCatalog HtmlCatalog = HtmlElementCatalog.CreateDefault();
+    private static readonly HtmlComponentCatalog HtmlComponentCatalog = new(HtmlCatalog);
+    private static readonly IHtmlContentModelPolicy HtmlContentPolicy = new HtmlContentModelPolicy(HtmlCatalog);
 
-    // Selection / drag state
-    protected string? SelectedBlockId  { get; set; }
-    protected string? DraggedType      { get; set; }
-    protected int?    DraggedIndex     { get; set; }
+    protected IReadOnlyList<HtmlElementDefinition> HtmlElementDefinitions { get; }
+        = HtmlCatalog.Definitions
+            .OrderBy(definition => definition.PaletteCategory, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(definition => definition.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+    protected HtmlPageEditorSession HtmlEditor { get; private set; }
+        = CreateHtmlEditorSession(new HtmlPageContent(), new NativeStyleProfile());
+
+    protected HtmlElementDefinition? SelectedHtmlDefinition =>
+        HtmlEditor.SelectedNode is { Kind: HtmlNodeKind.Element } selected
+        && HtmlCatalog.TryGet(selected.TagName, out var definition)
+            ? definition
+            : null;
+
+    protected string? HtmlPropertyError { get; private set; }
+
+    protected bool HtmlElementEditorOpen { get; private set; }
+
+    protected bool HtmlRichTextEditorOpen { get; private set; }
+
+    protected string? HtmlRichTextError { get; private set; }
+
+    protected bool HtmlMediaSelectorOpen { get; private set; }
+
+    protected bool HtmlFragmentImportOpen { get; private set; }
+
+    protected string? HtmlFragmentImportError { get; private set; }
+
+    protected bool MarkdownInterchangeOpen { get; private set; }
+
+    protected MarkdownInterchangeMode MarkdownMode { get; private set; }
+
+    protected string MarkdownInterchangeText { get; private set; } = string.Empty;
+
+    protected string? MarkdownInterchangeError { get; private set; }
+
+    protected bool MarkdownFragmentEditorOpen { get; private set; }
+
+    protected string MarkdownFragmentInitialHtml { get; private set; } = string.Empty;
+
+    protected string? MarkdownFragmentError { get; private set; }
+
+    protected bool CustomHtmlFragmentEditorOpen { get; private set; }
+
+    protected string CustomHtmlFragmentInitialSource { get; private set; } = string.Empty;
+
+    protected string? CustomHtmlFragmentError { get; private set; }
+
+    protected bool ScribanFragmentEditorOpen { get; private set; }
+
+    protected string ScribanFragmentInitialSource { get; private set; } = string.Empty;
+
+    protected string? ScribanFragmentError { get; private set; }
+
+    protected PageRenderedFragment? SelectedRenderedFragment =>
+        HtmlEditor.SelectedNodeId is { } nodeId
+            ? (HtmlEditor.Composition.RenderedFragments ?? [])
+                .FirstOrDefault(fragment => fragment.NodeId == nodeId)
+            : null;
+
+    /// <summary>
+    /// Gets whether the selected Aero fragment owns source that can be assisted by AI.
+    /// </summary>
+    protected bool SelectedRenderedFragmentSupportsAi =>
+        SelectedRenderedFragment?.Kind is
+            PageRenderedFragmentKind.Markdown
+            or PageRenderedFragmentKind.CustomHtml
+            or PageRenderedFragmentKind.Scriban
+            or PageRenderedFragmentKind.SharpTs
+            or PageRenderedFragmentKind.Htmx;
+
+    protected IReadOnlyList<PageRegisteredFragmentDescriptor> RegisteredFragmentDescriptors { get; private set; } = [];
+
+    protected PageRegisteredFragment? SelectedRegisteredFragment =>
+        HtmlEditor.SelectedNodeId is { } nodeId
+            ? (HtmlEditor.Composition.RegisteredFragments ?? [])
+                .FirstOrDefault(fragment => fragment.NodeId == nodeId)
+            : null;
+
+    protected PageRegisteredFragmentDescriptor? SelectedRegisteredFragmentDescriptor =>
+        SelectedRegisteredFragment is { } fragment
+            ? RegisteredFragmentDescriptors.FirstOrDefault(descriptor =>
+                string.Equals(descriptor.Key, fragment.Key, StringComparison.Ordinal))
+            : null;
+
+    protected bool RegisteredFragmentEditorOpen { get; private set; }
+
+    protected string? RegisteredFragmentError { get; private set; }
+
+    private HtmlMediaTargetKind? _htmlMediaTarget;
+
+    private IStyleProfile? _siteStyleProfile;
+    private bool _styleProfileResolutionAttempted;
+
+    private static HtmlPageEditorSession CreateHtmlEditorSession(
+        HtmlPageContent content,
+        IStyleProfile styleProfile,
+        PageCompositionDocument? composition = null) => new(
+        content,
+        HtmlCatalog,
+        HtmlContentPolicy,
+        new HtmlContentValidator(
+            HtmlCatalog,
+            HtmlContentPolicy,
+            new HtmlAttributePolicy()),
+        new HtmlLayoutStarterFactory(HtmlCatalog),
+        HtmlComponentCatalog,
+        new NativeCssStyleCompiler(),
+        styleProfile,
+        composition);
+
+    private static IHtmlFragmentImporter CreateHtmlFragmentImporter() => new HtmlFragmentImporter(
+        HtmlCatalog,
+        new HtmlAttributePolicy(),
+        HtmlContentPolicy,
+        new HtmlContentValidator(HtmlCatalog, HtmlContentPolicy, new HtmlAttributePolicy()));
+
+    private static IMarkdownInterchangeAdapter CreateMarkdownInterchangeAdapter() =>
+        new MarkdownInterchangeAdapter(
+            CreateHtmlFragmentImporter(),
+            new HtmlContentValidator(HtmlCatalog, HtmlContentPolicy, new HtmlAttributePolicy()));
+
+    private static HtmlStaticRenderer CreateHtmlStaticRenderer() => new(
+        HtmlCatalog,
+        HtmlContentPolicy,
+        new HtmlAttributePolicy(),
+        new HtmlContentValidator(HtmlCatalog, HtmlContentPolicy, new HtmlAttributePolicy()));
 
     // UI state
-    protected bool   SidebarCollapsed { get; set; }
-    protected bool   PreviewMode      { get; set; }
-    protected string PreviewDevice    { get; set; } = "desktop";
-    protected bool   IsPreviewRendering { get; set; }
-    protected string? PreviewHtml { get; set; }
-    protected string? PreviewError { get; set; }
-    protected string PreviewFragmentUrl => BuildAbsoluteUrl("api/v1/admin/preview/pages/render-fragment");
-    protected string? PreviewFrameUrl => Id is { } id
+        /// <summary>
+    /// Gets or sets the Preview Mode.
+    /// </summary>
+protected bool   PreviewMode      { get; set; }
+        /// <summary>
+    /// Gets or sets the Is Preview Rendering.
+    /// </summary>
+protected bool   IsPreviewRendering { get; set; }
+        /// <summary>
+    /// Gets or sets the Preview Html.
+    /// </summary>
+protected string? PreviewHtml { get; set; }
+        /// <summary>
+    /// Gets or sets the Preview Error.
+    /// </summary>
+protected string? PreviewError { get; set; }
+        /// <summary>
+    /// Gets or sets the Preview Fragment Url.
+    /// </summary>
+protected string PreviewFragmentUrl => BuildAbsoluteUrl("api/v1/admin/preview/pages/render-fragment");
+        /// <summary>
+    /// Gets or sets the Preview Frame Url.
+    /// </summary>
+protected string? PreviewFrameUrl => Id is { } id
+        && !(UsesSourceEditor && _pageState == PageState.Dirty)
         ? BuildAbsoluteUrl($"_cms/preview/pages/drafts/{id}?previewVersion={_previewRefreshVersion}", _previewBaseUri)
         : null;
-    protected string PreviewFrameDocument => BuildPreviewFrameDocument(PreviewHtml, NavManager.BaseUri, L);
-    protected bool   RightSidebarCollapsed { get; set; } = true;
-    protected bool   IsSaving              { get; set; }
-    protected string ActiveTab             { get; set; } = "editor";
+        /// <summary>
+    /// Gets or sets the Preview Frame Document.
+    /// </summary>
+protected string PreviewFrameDocument => BuildPreviewFrameDocument(PreviewHtml, NavManager.BaseUri, L);
+        /// <summary>
+    /// Gets or sets the Right Sidebar Collapsed.
+    /// </summary>
+protected bool   RightSidebarCollapsed { get; set; } = true;
+        /// <summary>
+    /// Gets or sets the Is Saving.
+    /// </summary>
+protected bool   IsSaving              { get; set; }
+        /// <summary>
+    /// Gets or sets the Active Tab.
+    /// </summary>
+protected string ActiveTab             { get; set; } = "editor";
 
-    // Sidebar category toggles
-    protected bool CategoryAeroUi    { get; set; } = true;
-    protected bool CategoryLegacyUi  { get; set; } = true;
-    protected bool CategoryAeroUx    { get; set; } = true;
-    protected bool CategoryMedia     { get; set; } = true;
-    protected bool CategoryReferences { get; set; }
-    protected bool CategorySettings   { get; set; } = true;
-    protected bool CategoryHyper      { get; set; } = true;
-    protected bool CategoryNeo        { get; set; } = true;
+    private const string SidebarStateStorageKey = "aero.page-editor.sidebar-state.v1";
 
     // Page Settings
-    protected string PageSlug { get; set; } = string.Empty;
-    protected string Summary { get; set; } = string.Empty;
+        /// <summary>
+    /// Gets or sets the Page Slug.
+    /// </summary>
+protected string PageSlug { get; set; } = "new-page";
+protected string PageRouteTemplate { get; set; } = string.Empty;
+protected string? PageRouteParameterName
+{
+    get
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(
+            PageRouteTemplate,
+            "\\{([A-Za-z][A-Za-z0-9_]{0,63})\\}",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        return match.Success ? match.Groups[1].Value : null;
+    }
+}
+        /// <summary>
+    /// Gets or sets the Summary.
+    /// </summary>
+protected string Summary { get; set; } = string.Empty;
 
-    /// <summary>Tracks whether the slug should auto-populate from the title.</summary>
-    private enum SlugState { Auto, Loaded, Locked }
+    /// <summary>Tracks whether the slug should continue following the title.</summary>
+    private enum SlugState { Auto, Locked }
     private SlugState _slugState = SlugState.Auto;
 
     // Redundant ID removed to avoid ambiguity with ManagerComponent Base.Id
     // public string Id { get; set; } = string.Empty; 
 
     private string SeoTitle { get; set; } = string.Empty;
-    protected string SeoDescription { get; set; } = string.Empty;
-    protected bool   ShowInNavMenu { get; set; } = true;
-    protected bool   ShowHeaderNavigation { get; set; } = true;
-    protected bool   HideFooter { get; set; }
-    protected bool   ShowChatAgent { get; set; } = true;
-    protected ContentPublicationState PublicationState { get; set; } = ContentPublicationState.Draft;
+        /// <summary>
+    /// Gets or sets the Seo Description.
+    /// </summary>
+protected string SeoDescription { get; set; } = string.Empty;
+        /// <summary>
+    /// Gets or sets the Show In Nav Menu.
+    /// </summary>
+protected bool   ShowInNavMenu { get; set; } = true;
+        /// <summary>
+    /// Gets or sets the Show Header Navigation.
+    /// </summary>
+protected bool   ShowHeaderNavigation { get; set; } = true;
+        /// <summary>
+    /// Gets or sets the Hide Footer.
+    /// </summary>
+protected bool   HideFooter { get; set; }
+        /// <summary>
+    /// Gets or sets the Show Chat Agent.
+    /// </summary>
+protected bool   ShowChatAgent { get; set; } = true;
+    /// <summary>Gets or sets whether the published page is eligible for site search.</summary>
+protected bool IncludeInSearch { get; set; } = true;
+    /// <summary>Gets or sets whether the published page may ground public AI answers.</summary>
+protected bool IncludeInPublicAi { get; set; }
+        /// <summary>
+    /// Gets or sets the Publication State.
+    /// </summary>
+protected ContentPublicationState PublicationState { get; set; } = ContentPublicationState.Draft;
+    /// <summary>Gets whether the current draft differs from the public snapshot.</summary>
+protected bool HasUnpublishedChanges { get; set; }
+    /// <summary>Gets or sets the stable rendering strategy selected for this page.</summary>
+protected string RendererId { get; set; } = PageRendererIds.AeroComposition;
+
+    /// <summary>Gets the exact source draft retained independently of visual composition state.</summary>
+protected string DraftSource { get; set; } = string.Empty;
+
+    /// <summary>Gets the full-page renderers currently registered by the host.</summary>
+protected IReadOnlyList<PageRendererDescriptor> PageRendererDescriptors { get; set; } =
+[
+    new(
+        PageRendererIds.AeroComposition,
+        "Aero",
+        PageEditorKinds.VisualComposition,
+        SupportsFragments: true,
+        IsExperimental: false)
+];
+
+    private ExpandableMonacoSourceEditor? _sourceEditor;
+    private bool _isSourceEditorExpanded;
+    private bool _sourceSnapshotPending;
+    private bool _pageTypeDialogOpen;
+    private bool _pageTypeSelectionComplete;
+    private bool _aiAvailabilityResolved;
+    private bool _sourceAiEnabled;
+
+    /// <summary>Gets the selected renderer descriptor advertised by the host.</summary>
+protected PageRendererDescriptor? SelectedPageRenderer => PageRendererDescriptors.FirstOrDefault(
+        descriptor => string.Equals(descriptor.Id, RendererId, StringComparison.Ordinal));
+
+    /// <summary>Gets whether the selected renderer requires a full-page source editor.</summary>
+protected bool UsesSourceEditor =>
+        SelectedPageRenderer?.RequiresSource == true;
+
+    /// <summary>Gets the Monaco language for the selected source renderer.</summary>
+protected string SourceEditorLanguage =>
+        SelectedPageRenderer?.SourceLanguage ?? "plaintext";
+
+    /// <summary>Gets the source-kind label announced by Monaco and its expansion control.</summary>
+protected string SourceEditorAccessibleLabel =>
+        $"{SelectedPageRenderer?.DisplayName ?? "Source"} editor";
+
+    /// <summary>Gets the identity that recreates Monaco only when the page or renderer changes.</summary>
+protected string SourceEditorKey =>
+        $"{Id?.ToString(CultureInfo.InvariantCulture) ?? "new"}:{RendererId}";
+
+    /// <summary>Gets the stable DOM identifier for the current source editor.</summary>
+protected string SourceEditorId =>
+        $"page-source-{Id?.ToString(CultureInfo.InvariantCulture) ?? "new"}-{RendererId.Replace('.', '-')}";
+
+    /// <summary>Gets the source workspace class while retaining expansion ownership in PageEditor.</summary>
+protected string SourceWorkspaceCssClass => _isSourceEditorExpanded
+        ? "pe-source-workspace pe-source-workspace--expanded"
+        : "pe-source-workspace";
+
+    /// <summary>Gets whether source assistance is backed by globally enabled usable AI settings.</summary>
+    protected bool SourceAiEnabled => _aiAvailabilityResolved && _sourceAiEnabled;
+
+    /// <summary>Gets whether changing the renderer cannot discard renderer-specific draft work.</summary>
+    protected bool CanChangeNewPageType =>
+        !Id.HasValue
+        && string.IsNullOrWhiteSpace(DraftSource)
+        && HtmlEditor.Content.Root.Children.Count == 0
+        && DraftComposition.ContentLists.Count == 0
+        && DraftComposition.ContentItems.Count == 0
+        && DraftComposition.FieldBindings.Count == 0
+        && DraftComposition.RenderedFragments.Count == 0
+        && DraftComposition.RegisteredFragments.Count == 0
+        && DraftComposition.ContentQueries.Count == 0;
+
+    /// <summary>Gets the discoverable disabled-state explanation for source assistance.</summary>
+    protected string SourceAiUnavailableMessage => _aiAvailabilityResolved
+        ? "Configure and enable an AI provider to use source assistance."
+        : "Checking AI availability…";
+
+    /// <summary>Gets the discoverable label for page and fragment AI controls.</summary>
+    protected string SourceAiButtonTitle => SourceAiEnabled
+        ? "Open AI assistant"
+        : SourceAiUnavailableMessage;
     /// <summary>Optional parent page ID to pre-select when creating a new child page.</summary>
     [SupplyParameterFromQuery(Name = "parentId")]
     protected long? ParentId { get; set; }
 
-    [SupplyParameterFromQuery(Name = "tab")]
+        /// <summary>
+    /// Gets or sets the Requested Tab.
+    /// </summary>
+[SupplyParameterFromQuery(Name = "tab")]
     protected string? RequestedTab { get; set; }
 
     /// <summary>Read-only parent path prefix shown as a pill before the slug input.</summary>
     protected string ParentSlugPrefix { get; set; } = "";
 
-    protected CmsPageDetail? LoadedPage { get; set; }
-    protected SiteViewModel? CurrentSite { get; set; }
-    protected IReadOnlyList<CmsPageDetail> PageCultureVariants { get; set; } = [];
-    protected string SelectedTranslationCulture { get; set; } = string.Empty;
-    protected string TranslationSlug { get; set; } = string.Empty;
-    protected bool IsLoadingTranslations { get; set; }
-    protected bool IsCreatingTranslation { get; set; }
-    protected bool IsBulkPublishingTranslations { get; set; }
-    protected bool IsTranslatingAll { get; set; }
-    protected bool OverwriteExistingTranslations { get; set; }
-    protected HashSet<string> TranslatingCultures { get; } = new(StringComparer.OrdinalIgnoreCase);
-    protected IReadOnlyList<string> SupportedCultures =>
+        /// <summary>
+    /// Gets or sets the Loaded Page.
+    /// </summary>
+protected CmsPageDetail? LoadedPage { get; set; }
+        /// <summary>
+    /// Gets or sets the Current Site.
+    /// </summary>
+protected SiteViewModel? CurrentSite { get; set; }
+        /// <summary>
+    /// Gets or sets the Page Culture Variants.
+    /// </summary>
+protected IReadOnlyList<CmsPageDetail> PageCultureVariants { get; set; } = [];
+        /// <summary>
+    /// Gets or sets the Selected Translation Culture.
+    /// </summary>
+protected string SelectedTranslationCulture { get; set; } = string.Empty;
+        /// <summary>
+    /// Gets or sets the Translation Slug.
+    /// </summary>
+protected string TranslationSlug { get; set; } = string.Empty;
+        /// <summary>
+    /// Gets or sets the Is Loading Translations.
+    /// </summary>
+protected bool IsLoadingTranslations { get; set; }
+        /// <summary>
+    /// Gets or sets the Is Creating Translation.
+    /// </summary>
+protected bool IsCreatingTranslation { get; set; }
+        /// <summary>
+    /// Gets or sets the Is Bulk Publishing Translations.
+    /// </summary>
+protected bool IsBulkPublishingTranslations { get; set; }
+        /// <summary>
+    /// Gets or sets the Is Translating All.
+    /// </summary>
+protected bool IsTranslatingAll { get; set; }
+        /// <summary>
+    /// Gets or sets the Overwrite Existing Translations.
+    /// </summary>
+protected bool OverwriteExistingTranslations { get; set; }
+        /// <summary>
+    /// Gets or sets the Translating Cultures.
+    /// </summary>
+protected HashSet<string> TranslatingCultures { get; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>
+    /// Gets or sets the Supported Cultures.
+    /// </summary>
+protected IReadOnlyList<string> SupportedCultures =>
         CurrentSite?.SupportedCultures is { Count: > 0 } cultures
             ? cultures
             : [LoadedPage?.Culture ?? CurrentSite?.DefaultCulture ?? "en-US"];
 
-    protected IEnumerable<string> AvailableTranslationCultures =>
+        /// <summary>
+    /// Gets or sets the Available Translation Cultures.
+    /// </summary>
+protected IEnumerable<string> AvailableTranslationCultures =>
         SupportedCultures
             .Select(NormalizeCultureName)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -151,28 +482,11 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
                 string.Equals(variant.Culture, culture, StringComparison.OrdinalIgnoreCase)))
             .ToList();
 
-    protected IReadOnlyList<DocsSummary>? DocsCategories { get; set; }
-
-    // Media modal
-    protected bool         MediaModalOpen   { get; set; }
-    protected EditorBlock? CurrentMediaBlock { get; set; }
-    protected bool         IsGalleryMode    { get; set; }
-    protected string?      MediaContext     { get; set; }   // "background" | "nested"
-    protected NestedBlock? NestedMediaTarget { get; set; }
-
-    // Block edit modal
-    protected bool BlockEditorModalOpen { get; set; }
-    protected string? EditingBlockId { get; set; }
-    protected EditorBlock? CurrentEditBlock =>
-        string.IsNullOrEmpty(EditingBlockId)
-            ? null
-            : Blocks.FirstOrDefault(block => block.EditorId == EditingBlockId);
-
-    private Dictionary<string, List<ReferenceItem>> _referenceData = new();
-    protected Dictionary<string, string> DynamicTemplatePreviewHtml { get; } = new();
-
     // Toasts
-    protected List<ToastMessage> Toasts { get; set; } = [];
+        /// <summary>
+    /// Gets or sets the Toasts.
+    /// </summary>
+protected List<ToastMessage> Toasts { get; set; } = [];
 
     // Auto-save timer & dirty tracking
     private const int PreviewDebounceMilliseconds = 300;
@@ -180,19 +494,36 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
     private CancellationTokenSource? _previewDebounceCts;
     private string? _previewBaseUri;
     private long _previewRefreshVersion;	
-
     /// <summary>Tracks whether unsaved changes exist. Auto-save only fires when Dirty.</summary>
     private enum PageState { Clean, Dirty }
     private PageState _pageState = PageState.Dirty;  // new pages start dirty
+    private bool _routeDecisionPending;
 
     // ──────────────────────────────────────────────────────────
     // Lifecycle  (mirrors Alpine.js init())
     // ──────────────────────────────────────────────────────────
 
     private long? _previousParentId;
+    private long? _loadedPageId;
+    private bool _isPersistedPageLoaded;
 
-    protected override async Task OnParametersSetAsync()
+        /// <summary>
+    /// OnParametersSetAsync method.
+    /// </summary>
+protected override async Task OnParametersSetAsync()
     {
+        // Route parameters can change while this component remains alive (for
+        // example, after creating a page and replacing /editor with
+        // /editor/{id}). Loading in OnInitializedAsync misses that transition
+        // and leaves an interactive WASM instance holding the new ID with the
+        // default new-page draft. Always synchronize routed resource state
+        // from OnParametersSetAsync instead.
+        if (Id is { } pageId && _loadedPageId != pageId)
+        {
+            _isPersistedPageLoaded = false;
+            await LoadPageAsync(pageId);
+        }
+
         if (IsKnownTab(RequestedTab))
         {
             ActiveTab = NormalizeTab(RequestedTab);
@@ -205,85 +536,327 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         }
     }
 
-    protected override async Task OnInitializedAsync()
+        /// <summary>
+    /// OnInitializedAsync method.
+    /// </summary>
+protected override async Task OnInitializedAsync()
     {
-        PageEditorBlockRegistry.RegisterProviders(PageEditorBlockProviders);
+        RestoreSidebarState();
 
         await ResolvePreviewBaseUriAsync();
         CurrentSite = await ResolveCurrentSiteAsync();
+        await EnsureSiteStyleProfileAsync();
+        await LoadPageRendererCatalogAsync();
+        await LoadRegisteredFragmentCatalogAsync();
+        await LoadAiAvailabilityAsync();
 
-        if (Id.HasValue)
-        {
-            await LoadPageAsync(Id.Value);
-        }
-        else
+        if (!Id.HasValue)
         {
             UpdateLastSaved();
         }
+        else
+        {
+            _pageTypeSelectionComplete = true;
+        }
 
         await RefreshParentSlugPrefixAsync();
+        if (_pageTypeSelectionComplete)
+        {
+            StartAutoSaveTimer();
+        }
+    }
+
+    /// <summary>Applies an explicitly loaded source snapshot after Monaco is mounted.</summary>
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender && !Id.HasValue && !_pageTypeSelectionComplete)
+        {
+            await ShowPageTypeDialogAsync(cancelReturnsToPages: true);
+        }
+
+        if (_sourceSnapshotPending && UsesSourceEditor && _sourceEditor is not null)
+        {
+            _sourceSnapshotPending = false;
+            await _sourceEditor.SetValueAsync(DraftSource);
+        }
+    }
+
+    private void StartAutoSaveTimer()
+    {
+        if (_autoSaveTimer is not null)
+        {
+            return;
+        }
 
         _autoSaveTimer = new System.Timers.Timer(30_000);
         _autoSaveTimer.Elapsed += async (_, _) => await InvokeAsync(AutoSaveAsync);
         _autoSaveTimer.AutoReset = true;
         _autoSaveTimer.Start();
+    }
 
-        var result = await DocsClient.GetCategoriesAsync();
-
-        if (result is Result<IReadOnlyList<DocsSummary>, AeroError>.Ok ok)
+    private async Task ShowPageTypeDialogAsync(bool cancelReturnsToPages)
+    {
+        if (_pageTypeDialogOpen || PageRendererDescriptors.Count == 0)
         {
-            DocsCategories = ok.Value;
+            return;
+        }
+
+        _pageTypeDialogOpen = true;
+        try
+        {
+            var result = await DialogService.OpenAsync<NewPageTypeDialog>(
+                "Choose a page type",
+                new Dictionary<string, object>
+                {
+                    [nameof(NewPageTypeDialog.Renderers)] = PageRendererDescriptors,
+                    [nameof(NewPageTypeDialog.SelectedRendererId)] = RendererId
+                },
+                new DialogOptions
+                {
+                    Width = "34rem",
+                    Resizable = false,
+                    Draggable = false,
+                    CloseDialogOnOverlayClick = false
+                });
+
+            if (result is not NewPageTypeDialogResult choice)
+            {
+                if (cancelReturnsToPages)
+                {
+                    NavManager.NavigateTo("/manager/pages");
+                }
+
+                return;
+            }
+
+            var rendererChanged = !string.Equals(RendererId, choice.RendererId, StringComparison.Ordinal);
+            RendererId = choice.RendererId;
+            if (rendererChanged
+                && PageRendererDescriptors.FirstOrDefault(descriptor =>
+                    string.Equals(descriptor.Id, RendererId, StringComparison.Ordinal)) is { } descriptor)
+            {
+                DraftSource = descriptor.RequiresSource
+                    ? descriptor.InitialSource ?? string.Empty
+                    : string.Empty;
+            }
+            _isSourceEditorExpanded = false;
+            _pageTypeSelectionComplete = true;
+            _pageState = rendererChanged && !cancelReturnsToPages
+                ? PageState.Dirty
+                : PageState.Clean;
+            StartAutoSaveTimer();
+            await InvokeAsync(StateHasChanged);
+        }
+        finally
+        {
+            _pageTypeDialogOpen = false;
+        }
+    }
+
+    /// <summary>Allows an unsaved page to revisit its type choice without creating a page.</summary>
+    protected Task ChangeNewPageTypeAsync() => ShowPageTypeDialogAsync(cancelReturnsToPages: false);
+
+    private async Task LoadAiAvailabilityAsync()
+    {
+        try
+        {
+            var settingsResult = await AiClient.GetSettingsAsync();
+            var providersResult = await AiClient.GetProviderOptionsAsync();
+            _sourceAiEnabled =
+                settingsResult is Result<AiSettingsConfiguration, AeroError>.Ok { Value.Enabled: true }
+                && providersResult is Result<IReadOnlyList<AiProviderOption>, AeroError>.Ok { Value.Count: > 0 };
+        }
+        finally
+        {
+            _aiAvailabilityResolved = true;
+        }
+    }
+
+    /// <summary>Opens the configured manager AI surface from the source or element workspace.</summary>
+    protected Task OpenSourceAiAsync()
+    {
+        if (SourceAiEnabled)
+        {
+            ManagerAssistantState.Toggle();
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Opens the manager AI surface from a source-backed fragment tile.</summary>
+    protected Task OpenSourceAiForFragmentAsync(PageRenderedFragmentKind _)
+        => OpenSourceAiAsync();
+
+    private async Task LoadRegisteredFragmentCatalogAsync()
+    {
+        var result = await PagesClient.GetRegisteredFragmentsAsync();
+        switch (result)
+        {
+            case Result<IReadOnlyList<PageRegisteredFragmentDescriptor>, AeroError>.Ok ok:
+                RegisteredFragmentDescriptors = ok.Value;
+                break;
+            case Result<IReadOnlyList<PageRegisteredFragmentDescriptor>, AeroError>.Failure failure:
+                RegisteredFragmentDescriptors = [];
+                ShowToast($"Registered fragments unavailable: {FormatError(failure.Error)}", "error");
+                break;
+        }
+    }
+
+    private async Task LoadPageRendererCatalogAsync()
+    {
+        var result = await PagesClient.GetRenderersAsync();
+        switch (result)
+        {
+            case Result<IReadOnlyList<PageRendererDescriptor>, AeroError>.Ok { Value.Count: > 0 } ok:
+                PageRendererDescriptors = ok.Value;
+                if (!PageRendererDescriptors.Any(descriptor =>
+                        string.Equals(descriptor.Id, RendererId, StringComparison.Ordinal)))
+                {
+                    RendererId = PageRendererDescriptors[0].Id;
+                }
+                break;
+            case Result<IReadOnlyList<PageRendererDescriptor>, AeroError>.Failure failure:
+                ShowToast($"Page renderers unavailable: {FormatError(failure.Error)}", "error");
+                break;
+        }
+    }
+
+    private bool RendererUsesSourceEditor(string rendererId)
+        => PageRendererDescriptors.Any(descriptor =>
+               string.Equals(descriptor.Id, rendererId, StringComparison.Ordinal)
+               && descriptor.RequiresSource);
+
+    /// <summary>Retains both visual and source state when a new page changes renderers.</summary>
+    protected Task OnRendererChangedAsync()
+    {
+        _isSourceEditorExpanded = false;
+        MarkDirty();
+        QueuePreviewRefresh();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Accepts live source from the leaf editor without resetting Monaco parameters.</summary>
+    protected Task OnDraftSourceChangedAsync(string source)
+    {
+        if (string.Equals(DraftSource, source, StringComparison.Ordinal))
+        {
+            return Task.CompletedTask;
+        }
+
+        DraftSource = source;
+        MarkDirty();
+        QueuePreviewRefresh();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Owns source workspace expansion independently of Monaco source state.</summary>
+    protected Task SetSourceEditorExpandedAsync(bool isExpanded)
+    {
+        _isSourceEditorExpanded = isExpanded;
+        return Task.CompletedTask;
+    }
+
+    private async Task SynchronizeDraftSourceAsync()
+    {
+        if (UsesSourceEditor && _sourceEditor is not null)
+        {
+            var source = await _sourceEditor.GetValueAsync();
+            if (!string.Equals(DraftSource, source, StringComparison.Ordinal))
+            {
+                DraftSource = source;
+                MarkDirty();
+            }
         }
     }
 
     private async Task LoadPageAsync(long id)
     {
-        await LoadReferenceDataAsync();
-
         var result = await PagesClient.GetByIdAsync(id);
         if (result is Result<CmsPageDetail, AeroError>.Ok ok)
         {
             var page = ok.Value;
+            if (!await BindPageOwnerStyleProfileAsync(page.SiteId))
+            {
+                return;
+            }
+
             LoadedPage = page;
+            RendererId = PageRendererIds.NormalizeOrDefault(page.RendererId);
+            DraftSource = string.Empty;
             PageTitle = page.Title;
             PageSlug = page.Slug;
-            _slugState = SlugState.Loaded;  // preserve DB slug — never auto-overwrite
+            PageRouteTemplate = page.RouteTemplate ?? string.Empty;
+            // A loaded page follows its title until the author explicitly edits
+            // the slug. This keeps the common title -> URL workflow predictable.
+            _slugState = SlugState.Auto;
             Summary = page.Excerpt ?? string.Empty;
             SeoTitle = page.SeoTitle ?? string.Empty;
             SeoDescription = page.SeoDescription ?? string.Empty;
             PublicationState = page.PublicationState;
+            HasUnpublishedChanges = page.HasUnpublishedChanges;
             ShowInNavMenu = page.ShowInNavMenu; 
             ShowHeaderNavigation = page.ShowHeaderNavigation;
             HideFooter = page.HideFooter;
             ShowChatAgent = page.ShowChatAgent;
+            IncludeInSearch = page.IncludeInSearch;
+            IncludeInPublicAi = page.IncludeInPublicAi;
             ParentId = page.ParentId;
             
-            // Load blocks if available in API
-            if (page.Blocks != null)
-            {
-                Blocks = page.Blocks.ToList();
-            }
+            HtmlEditor = CreateHtmlEditorSession(
+                page.DraftContent ?? new HtmlPageContent(),
+                _siteStyleProfile!,
+                page.DraftComposition);
 
-            // Check for a newer draft — if one exists, use it as the in-progress state
-            var draftResult = await PagesClient.GetDraftAsync(id);
-            if (draftResult is Result<PageDraftSummary?, AeroError>.Ok { Value: not null } draftOk)
+            if (!await LoadDraftSourceAsync(id))
             {
-                var draft = draftOk.Value;
-                PageTitle = draft.Title;
-                PageSlug = draft.Slug;
-                Summary = draft.Summary ?? string.Empty;
-                if (draft.Blocks is not null)
-                    Blocks = draft.Blocks.ToList();
+                return;
             }
 
             UpdateLastSaved();
             _pageState = PageState.Clean;
+            _loadedPageId = id;
+            _isPersistedPageLoaded = true;
             await LoadPageTranslationsAsync();
             await InvokeAsync(StateHasChanged);
         }
         else
         {
             ShowToast(L["Error loading page"], "error");
+        }
+    }
+
+    private async Task<bool> LoadDraftSourceAsync(long pageId)
+    {
+        _sourceSnapshotPending = false;
+        if (!RendererUsesSourceEditor(RendererId))
+        {
+            DraftSource = string.Empty;
+            return true;
+        }
+
+        var result = await PagesClient.GetSourceAsync(pageId);
+        switch (result)
+        {
+            case Result<PageSourceViewModel, AeroError>.Ok ok
+                when string.Equals(
+                    PageRendererIds.NormalizeOrDefault(ok.Value.RendererId),
+                    RendererId,
+                    StringComparison.Ordinal):
+                DraftSource = ok.Value.Source;
+                _sourceSnapshotPending = true;
+                return true;
+            case Result<PageSourceViewModel, AeroError>.Ok:
+                DraftSource = string.Empty;
+                ShowToast(L["The saved source does not match this page renderer."], "error");
+                return false;
+            case Result<PageSourceViewModel, AeroError>.Failure failure:
+                DraftSource = string.Empty;
+                ShowToast(L["Source unavailable: {0}", FormatError(failure.Error)], "error");
+                return false;
+            default:
+                DraftSource = string.Empty;
+                ShowToast(L["Source unavailable."], "error");
+                return false;
         }
     }
 
@@ -322,814 +895,1116 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         catch { ParentSlugPrefix = ""; }
     }
 
-    private async Task LoadReferenceDataAsync()
-    {
-        // Reference Picker data
-        var pagesTask = PagesClient.GetAllAsync(take: 50);
-        var blogsTask = BlogClient.GetAllAsync(take: 50);
-        var catsTask = CategoriesClient.GetAllAsync();
-        var tagsTask = TagsClient.GetAllAsync();
-        var usersTask = UsersClient.GetAllAsync(take: 50);
-
-        await pagesTask;
-        await blogsTask;
-        await catsTask;
-        await tagsTask;
-        await usersTask;
-
-        if (pagesTask.Result is Result<PagedResult<PageSummary>, AeroError>.Ok pagesOk)
-            _referenceData["pages"] = pagesOk.Value.Items.Select(p => new ReferenceItem(p.Id.ToString(), p.Title)).ToList();
-        
-        if (blogsTask.Result is Result<PagedResult<BlogSummary>, AeroError>.Ok blogsOk)
-            _referenceData["posts"] = blogsOk.Value.Items.Select(p => new ReferenceItem(p.Id.ToString(), p.Title)).ToList();
-            
-        if (catsTask.Result is Result<IReadOnlyList<CategorySummary>, AeroError>.Ok catsOk)
-            _referenceData["categories"] = catsOk.Value.Select(c => new ReferenceItem(c.Id.ToString(), Name: c.Name)).ToList();
-            
-        if (tagsTask.Result is Result<IReadOnlyList<TagSummary>, AeroError>.Ok tagsOk)
-            _referenceData["tags"] = tagsOk.Value.Select(t => new ReferenceItem(t.Id.ToString(), Name: t.Name)).ToList();
-            
-        if (usersTask.Result is Result<PagedResult<UserSummary>, AeroError>.Ok usersOk)
-            _referenceData["authors"] = usersOk.Value.Items.Select(u => new ReferenceItem(u.Id.ToString(), Name: u.DisplayName)).ToList();
-    }
-
-    public void Dispose()
+        /// <summary>
+    /// DisposeAsync method.
+    /// </summary>
+public ValueTask DisposeAsync()
     {
         _autoSaveTimer?.Dispose();
         _previewDebounceCts?.Cancel();
         _previewDebounceCts?.Dispose();
+        return ValueTask.CompletedTask;
     }
 
-    protected override async Task OnAfterRenderAsync(bool firstRender)
+        /// <summary>
+    /// OnRightSidebarCollapsedChanged method.
+    /// </summary>
+protected Task OnRightSidebarCollapsedChanged(bool isCollapsed)
     {
-        await JSRuntime.InvokeVoidAsync("PeNavTooltip.refresh");
-    }
-
-    // ──────────────────────────────────────────────────────────
-    // Category toggle  (mirrors toggleCategory())
-    // ──────────────────────────────────────────────────────────
-
-    protected void ToggleCategory(string category)
-    {
-        switch (category)
-        {
-            case "aeroui":    CategoryAeroUi    = !CategoryAeroUi;    break;
-            case "legacyui":  CategoryLegacyUi  = !CategoryLegacyUi;  break;
-            case "aeroux":    CategoryAeroUx    = !CategoryAeroUx;    break;
-            case "media":     CategoryMedia     = !CategoryMedia;     break;
-            case "references": CategoryReferences = !CategoryReferences; break;
-            case "settings":   CategorySettings   = !CategorySettings;   break;
-            case "hyper":      CategoryHyper      = !CategoryHyper;      break;
-            case "neo":        CategoryNeo        = !CategoryNeo;        break;
-        }
-    }
-
-    protected IReadOnlyList<PageEditorCatalog.NeoEditorCatalogItem> NeoAeroCatalogItems =>
-        Catalog.GetCatalogItems()
-            .Where(i => i.Section == PageEditorCatalog.NeoEditorCatalogSection.AeroUi)
-            .OrderBy(i => i.SortOrder)
-            .ToList();
-
-    protected IReadOnlyList<PageEditorCatalog.NeoEditorCatalogItem> LegacyUiCatalogItems { get; } =
-    [
-        CatalogItem("boring_hero", "Boring Hero", 10),
-        CatalogItem("hero", "Hero", 20),
-        CatalogItem("text", "Text", 30),
-        CatalogItem("columns", "Columns", 40),
-        CatalogItem("content", "Rich Text", 50),
-        CatalogItem("markdown", "Markdown", 60),
-        CatalogItem("raw_html", "Raw HTML", 70),
-        CatalogItem("dynamic_template", "Scriban", 80),
-        CatalogItem("quote", "Quote", 90),
-        CatalogItem("separator", "Separator", 100)
-    ];
-
-    protected IReadOnlyList<PageEditorCatalog.NeoEditorCatalogItem> AeroUxCatalogItems { get; } =
-    [
-        CatalogItem("aero_hero", "Aero Hero", 10),
-        CatalogItem("aero_features", "Features", 20),
-        CatalogItem("aero_cta", "CTA", 30),
-        CatalogItem("aero_blog", "Blog", 40),
-        CatalogItem("aero_pricing", "Pricing", 50),
-        CatalogItem("aero_teams", "Teams", 60),
-        CatalogItem("aero_testimonials", "Testimonials", 70),
-        CatalogItem("aero_faq", "FAQ", 80),
-        CatalogItem("aero_portfolio", "Portfolio", 90),
-        CatalogItem("aero_contact", "Contact", 100),
-        CatalogItem("aero_table", "Table", 110),
-        CatalogItem("aero_auth", "Auth", 120)
-    ];
-
-    protected IReadOnlyList<PageEditorCatalog.NeoEditorCatalogItem> MediaCatalogItems { get; } =
-    [
-        CatalogItem("image", "Image", 10),
-        CatalogItem("video", "Video", 20),
-        CatalogItem("gallery", "Gallery", 30),
-        CatalogItem("carousel", "Carousel", 40),
-        CatalogItem("audio", "Audio", 50)
-    ];
-
-    protected IReadOnlyList<PageEditorCatalog.NeoEditorCatalogItem> ReferenceCatalogItems { get; } =
-    [
-        CatalogItem("pages", "Pages", 10),
-        CatalogItem("posts", "Posts", 20),
-        CatalogItem("categories", "Categories", 30),
-        CatalogItem("tags", "Tags", 40),
-        CatalogItem("authors", "Authors", 50)
-    ];
-
-    protected IReadOnlyList<PageEditorCatalog.NeoEditorCatalogItem> NeoHyperCatalogItems =>
-        Catalog.GetCatalogItems()
-            .Where(i => i.Section == PageEditorCatalog.NeoEditorCatalogSection.Hyper)
-            .Concat(PageEditorBlockRegistry.All.Select(ToCatalogItem))
-            .Where(i => i.Section == PageEditorCatalog.NeoEditorCatalogSection.Hyper)
-            .GroupBy(i => i.CatalogId, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.Last())
-            .OrderBy(i => i.SortOrder)
-            .ToList();
-
-    protected IReadOnlyList<PageEditorCatalog.NeoEditorCatalogItem> NeoNeoCatalogItems =>
-        PageEditorBlockRegistry.All
-            .Select(ToCatalogItem)
-            .Where(i => i.Section == PageEditorCatalog.NeoEditorCatalogSection.Neo)
-            .OrderBy(i => i.SortOrder)
-            .ToList();
-
-    private static PageEditorCatalog.NeoEditorCatalogItem ToCatalogItem(IPageEditorBlockDefinition definition) =>
-        new()
-        {
-            CatalogId = definition.CatalogId,
-            DisplayName = definition.DisplayName,
-            Description = definition.Description,
-            Section = ToCatalogSection(definition.Category),
-            Kind = ToCatalogKind(definition.Kind),
-            SortOrder = definition.SortOrder,
-            IconName = definition.IconName,
-            PublicStaticSsrSafe = definition.PublicStaticSsrSafe,
-            EditorPreviewComponentType = definition.PreviewComponentType,
-            PropertyEditorComponentType = definition.PropertyEditorComponentType
-        };
-
-    private static PageEditorCatalog.NeoEditorCatalogSection ToCatalogSection(string? category) =>
-        category?.Trim().ToLowerInvariant() switch
-        {
-            "aero ui" or "aeroui" or "aero" => PageEditorCatalog.NeoEditorCatalogSection.AeroUi,
-            "primitive" or "primitives" => PageEditorCatalog.NeoEditorCatalogSection.Primitives,
-            "component" or "components" => PageEditorCatalog.NeoEditorCatalogSection.Components,
-            "hyper" or "hyperui" or "hyper ui" => PageEditorCatalog.NeoEditorCatalogSection.Hyper,
-            "neo" or "neoui" or "neo ui" => PageEditorCatalog.NeoEditorCatalogSection.Neo,
-            _ => PageEditorCatalog.NeoEditorCatalogSection.AeroUi
-        };
-
-    private static PageEditorCatalog.NeoEditorCatalogKind ToCatalogKind(string? kind) =>
-        kind?.Trim().ToLowerInvariant() switch
-        {
-            "primitive" => PageEditorCatalog.NeoEditorCatalogKind.Primitive,
-            "component" => PageEditorCatalog.NeoEditorCatalogKind.Component,
-            _ => PageEditorCatalog.NeoEditorCatalogKind.Block
-        };
-
-    private static PageEditorCatalog.NeoEditorCatalogItem CatalogItem(string id, string name, int sortOrder) =>
-        new()
-        {
-            CatalogId = id,
-            DisplayName = name,
-            Section = PageEditorCatalog.NeoEditorCatalogSection.AeroUi,
-            Kind = PageEditorCatalog.NeoEditorCatalogKind.Block,
-            SortOrder = sortOrder,
-            IconName = "box",
-            PublicStaticSsrSafe = true
-        };
-
-    // ──────────────────────────────────────────────────────────
-    // Block management  (mirrors addBlock / deleteBlock / etc.)
-    // ──────────────────────────────────────────────────────────
-
-    protected void AddBlock(string type)
-    {
-        var block = CreateBlock(type);
-        Blocks.Add(block);
-        SelectBlock(block.EditorId);
-        MarkDirty();
-        ShowToast(L["Block added"], "success");
-        QueuePreviewRefresh();
-    }
-
-    protected Task OnEditorBlockChanged(EditorBlock block)
-    {
-        MarkDirty();
-        QueuePreviewRefresh();
+        RightSidebarCollapsed = isCollapsed;
+        PersistSidebarState();
         return Task.CompletedTask;
     }
 
-    protected void OpenBlockEditor(string editorId)
+    private void RestoreSidebarState()
     {
-        SelectedBlockId = editorId;
-        EditingBlockId = editorId;
-        BlockEditorModalOpen = true;
-    }
-
-    private void OpenBlockEditor(EditorBlock block)
-    {
-        OpenBlockEditor(block.EditorId);
-    }
-
-    protected void CloseBlockEditor()
-    {
-        BlockEditorModalOpen = false;
-        EditingBlockId = null;
-    }
-
-    protected string GetBlockDisplayName(EditorBlock block)
-    {
-        var allItems = NeoAeroCatalogItems
-            .Concat(NeoHyperCatalogItems)
-            .Concat(LegacyUiCatalogItems)
-            .Concat(AeroUxCatalogItems)
-            .Concat(MediaCatalogItems)
-            .Concat(ReferenceCatalogItems);
-
-        return allItems.FirstOrDefault(item => item.CatalogId == block.Type)?.DisplayName
-            ?? block.Type;
-    }
-
-    private EditorBlock CreateBlock(string type)
-    {
-        if (PageEditorBlockRegistry.TryGet(type, out var definition))
+        var state = AdminStorage.GetItem<SidebarState>(SidebarStateStorageKey);
+        if (state is null)
         {
-            return definition.CreateDefaultEditorBlock();
-        }
-
-        var block = new EditorBlock { Type = type };
-
-        switch (type)
-        {
-            // Neo catalog blocks
-            case "aero.hero.01":
-                block.Eyebrow         = "Introducing NeoUI v3";
-                block.MainText        = "Build beautiful Blazor apps";
-                block.Highlight       = "faster than ever";
-                block.SubText         = "100+ production-ready components for .NET Blazor. Accessible, customizable, and built for speed.";
-                block.CtaText         = "Get started for free";
-                block.CtaUrl          = "#";
-                block.CtaText2        = "View on GitHub";
-                block.CtaUrl2         = "#";
-                block.TrustMarkers    =
-                [
-                    "Free & open source",
-                    ".NET 8+ compatible",
-                    "Dark mode included",
-                    "100+ components"
-                ];
-                block.BackgroundImage = string.Empty;
-                break;
-            case "aero.hero.basic":
-                block.MainText        = "Welcome";
-                block.SubText         = "Your message goes here.";
-                block.CtaText         = "";
-                block.CtaUrl          = "";
-                block.BackgroundImage = string.Empty;
-                block.FullWidth       = true;
-                break;
-            case "boring_hero":
-                block.MainText = "Welcome";
-                block.SubText = "Your message goes here.";
-                block.FullWidth = true;
-                break;
-            case "hero":
-                block.MainText = "Main headline";
-                block.SubText = "Sub headline or description";
-                block.CtaText = "Learn more";
-                block.CtaUrl = "#";
-                block.Height = 512;
-                break;
-            case "text":
-                block.Content = "Enter your text here...";
-                break;
-            case "content":
-                block.Content = "<p>Start writing...</p>";
-                break;
-            case "markdown":
-                block.Content = "# Markdown content";
-                block.MarkdownView = "edit";
-                break;
-            case "raw_html":
-            case "ui.raw-html":
-                block.Content = "<p>Custom HTML</p>";
-                break;
-            case "dynamic_template":
-            case "neo.template.scriban":
-                block.ScribanTemplate = "{{ title }}";
-                block.ScribanDataJson = "{ \"title\": \"Hello\" }";
-                break;
-            case "quote":
-                block.Content = "Enter quote text...";
-                block.Author = "Author name";
-                break;
-            case "columns":
-            case "neo.layout.columns":
-                block.ColumnCount = 2;
-                block.Gap = 16;
-                block.EditorColumns =
-                [
-                    new EditorColumn(),
-                    new EditorColumn()
-                ];
-                break;
-            case "aero_hero":
-                block.MainText = "Aero Hero";
-                block.SubText = "Build a polished page section.";
-                block.CtaText = "Get started";
-                block.CtaUrl = "#";
-                break;
-            case "aero_features":
-                block.MainText = "Features";
-                block.SubText = "Everything you need.";
-                block.FeatureItems =
-                [
-                    new AeroFeatureItem { Title = "Fast", Description = "Ship quickly.", Icon = "zap" },
-                    new AeroFeatureItem { Title = "Flexible", Description = "Compose freely.", Icon = "layout" }
-                ];
-                break;
-            case "aero_cta":
-                block.MainText = "Ready to start?";
-                block.SubText = "Take the next step.";
-                block.CtaText = "Contact us";
-                block.CtaUrl = "#";
-                break;
-            case "aero_blog":
-                block.MainText = "Latest posts";
-                block.Description = "Recent articles and updates.";
-                break;
-            case "aero_pricing":
-                block.MainText = "Pricing";
-                block.Description = "Simple plans for every team.";
-                break;
-            case "aero_teams":
-                block.MainText = "Our team";
-                block.Description = "Meet the people behind the work.";
-                break;
-            case "aero_testimonials":
-                block.MainText = "Testimonials";
-                block.Description = "What customers are saying.";
-                break;
-            case "aero_faq":
-                block.MainText = "FAQ";
-                block.Description = "Common questions.";
-                block.FaqItems = [new AeroFaqItem { Question = "Question?", Answer = "Answer." }];
-                break;
-            case "aero_portfolio":
-                block.MainText = "Portfolio";
-                block.Description = "Selected work.";
-                break;
-            case "aero_contact":
-                block.MainText = "Contact";
-                block.Description = "Get in touch.";
-                break;
-            case "aero_table":
-                block.MainText = "Table";
-                block.Description = "Structured information.";
-                break;
-            case "aero_auth":
-                block.MainText = "Sign in";
-                block.Description = "Access your account.";
-                block.CtaText = "Continue";
-                break;
-            default:
-                break;
-        }
-
-        return block;
-    }
-
-    /// <summary>
-    /// Converts an EditorBlock to its corresponding BlockBase for property editing.
-    /// </summary>
-    private BlockBase? GetBlockBaseForEditor(EditorBlock? block)
-    {
-        if (block == null) return null;
-
-        if (PageEditorBlockRegistry.TryGet(block.Type, out var definition))
-        {
-            return definition.ToBlockBase(block);
-        }
-
-        var node = MapEditorBlockToNeoNode(block);
-        return block.Type switch
-        {
-            "aero.hero.basic" => BasicHeroBlockMapper.FromNode(node),
-            "media.image" => ImageBlockMapper.FromNode(node),
-            "media.video" => VideoBlockMapper.FromNode(node),
-            "media.audio" => AudioBlockMapper.FromNode(node),
-            "media.gallery" => GalleryBlockMapper.FromNode(node),
-            "ui.raw-html" => NeoRawHtmlBlockMapper.FromNode(node),
-            "ui.separator" => SeparatorBlockMapper.FromNode(node),
-            "neo.layout.columns" => NeoColumnsBlockMapper.FromNode(node),
-            _ => null
-        };
-    }
-
-    private static NeoPageNode MapEditorBlockToNeoNode(EditorBlock block)
-    {
-        if (PageEditorBlockRegistry.TryGet(block.Type, out var definition))
-        {
-            return definition.ToNeoPageNode(block);
-        }
-
-        return block.Type switch
-        {
-        "aero.hero.01" => new NeoPageNode
-        {
-            CatalogId = "aero.hero.01", Kind = NeoPageNodeKind.Block,
-            Properties = new Dictionary<string, JsonElement>
-            {
-                ["eyebrow"] = System.Text.Json.JsonSerializer.SerializeToElement(block.Eyebrow),
-                ["title"] = System.Text.Json.JsonSerializer.SerializeToElement(block.MainText),
-                ["highlight"] = System.Text.Json.JsonSerializer.SerializeToElement(block.Highlight),
-                ["description"] = System.Text.Json.JsonSerializer.SerializeToElement(block.SubText),
-                ["primaryText"] = System.Text.Json.JsonSerializer.SerializeToElement(block.CtaText),
-                ["primaryUrl"] = System.Text.Json.JsonSerializer.SerializeToElement(block.CtaUrl),
-                ["secondaryText"] = System.Text.Json.JsonSerializer.SerializeToElement(block.CtaText2),
-                ["secondaryUrl"] = System.Text.Json.JsonSerializer.SerializeToElement(block.CtaUrl2),
-                ["trustMarkers"] = System.Text.Json.JsonSerializer.SerializeToElement(block.TrustMarkers)
-            }
-        },
-        "aero.hero.basic" => new NeoPageNode
-        {
-            CatalogId = "aero.hero.basic", Kind = NeoPageNodeKind.Block,
-            Properties = new Dictionary<string, JsonElement>
-            {
-                ["title"] = System.Text.Json.JsonSerializer.SerializeToElement(block.MainText),
-                ["subtitle"] = System.Text.Json.JsonSerializer.SerializeToElement(block.SubText),
-                ["backgroundImageUrl"] = System.Text.Json.JsonSerializer.SerializeToElement(block.BackgroundImage),
-                ["ctaText"] = System.Text.Json.JsonSerializer.SerializeToElement(block.CtaText),
-                ["ctaUrl"] = System.Text.Json.JsonSerializer.SerializeToElement(block.CtaUrl)
-            }
-        },
-        "media.image" => new NeoPageNode
-        {
-            CatalogId = "media.image", Kind = NeoPageNodeKind.Block,
-            Properties = new Dictionary<string, JsonElement>
-            {
-                ["src"] = System.Text.Json.JsonSerializer.SerializeToElement(block.Src),
-                ["alt"] = System.Text.Json.JsonSerializer.SerializeToElement(block.Alt ?? string.Empty),
-                ["caption"] = System.Text.Json.JsonSerializer.SerializeToElement(block.Caption ?? string.Empty)
-            }
-        },
-        "media.video" => new NeoPageNode
-        {
-            CatalogId = "media.video", Kind = NeoPageNodeKind.Block,
-            Properties = new Dictionary<string, JsonElement>
-            {
-                ["src"] = System.Text.Json.JsonSerializer.SerializeToElement(block.Src),
-                ["autoplay"] = System.Text.Json.JsonSerializer.SerializeToElement(block.AutoPlay),
-                ["controls"] = System.Text.Json.JsonSerializer.SerializeToElement(true)
-            }
-        },
-        "media.audio" => new NeoPageNode
-        {
-            CatalogId = "media.audio", Kind = NeoPageNodeKind.Block,
-            Properties = new Dictionary<string, JsonElement>
-            {
-                ["src"] = System.Text.Json.JsonSerializer.SerializeToElement(block.Src),
-                ["controls"] = System.Text.Json.JsonSerializer.SerializeToElement(true)
-            }
-        },
-        "media.gallery" => new NeoPageNode
-        {
-            CatalogId = "media.gallery", Kind = NeoPageNodeKind.Block,
-            Properties = new Dictionary<string, JsonElement>
-            {
-                ["images"] = System.Text.Json.JsonSerializer.SerializeToElement(block.GalleryImages.Select(g => g.Src).ToList()),
-                ["columns"] = System.Text.Json.JsonSerializer.SerializeToElement(3)
-            }
-        },
-        "ui.raw-html" => new NeoPageNode
-        {
-            CatalogId = "ui.raw-html", Kind = NeoPageNodeKind.Block,
-            Properties = new Dictionary<string, JsonElement>
-            {
-                ["html"] = System.Text.Json.JsonSerializer.SerializeToElement(block.Content)
-            }
-        },
-        "ui.separator" => new NeoPageNode
-        {
-            CatalogId = "ui.separator", Kind = NeoPageNodeKind.Block,
-            Properties = []
-        },
-        _ => new NeoPageNode { CatalogId = block.Type, Kind = NeoPageNodeKind.Block, Properties = [] }
-        };
-    }
-
-    protected void SelectBlock(string id) => SelectedBlockId = id;
-
-    protected void DeleteBlock(int index)
-    {
-        Blocks.RemoveAt(index);
-        SelectedBlockId = null;
-        MarkDirty();
-        ShowToast(L["Block deleted"]);
-        QueuePreviewRefresh();
-    }
-
-    protected void DuplicateBlock(int index)
-    {
-        var original = Blocks[index];
-        var copy     = original.DeepClone();
-        copy.EditorId = Guid.NewGuid().ToString();
-
-        // Regenerate column IDs
-        foreach (var col in copy.EditorColumns)
-            col.ColId = Guid.NewGuid().ToString();
-
-        Blocks.Insert(index + 1, copy);
-        MarkDirty();
-        ShowToast(L["Block duplicated"], "success");
-        QueuePreviewRefresh();
-    }
-
-    protected void MoveBlockUp(int index)
-    {
-        if (index <= 0) return;
-        (Blocks[index], Blocks[index - 1]) = (Blocks[index - 1], Blocks[index]);
-        MarkDirty();
-        QueuePreviewRefresh();
-    }
-
-    protected void MoveBlockDown(int index)
-    {
-        if (index >= Blocks.Count - 1) return;
-        (Blocks[index], Blocks[index + 1]) = (Blocks[index + 1], Blocks[index]);
-        MarkDirty();
-        QueuePreviewRefresh();
-    }
-
-    // ──────────────────────────────────────────────────────────
-    // Drag & Drop  (mirrors dragStart / dragStartBlock / drop / etc.)
-    // ──────────────────────────────────────────────────────────
-
-    protected void DragStart(DragEventArgs e, string type)
-    {
-        DraggedType  = type;
-        DraggedIndex   = null;
-    }
-
-    /// <summary>Handle canvas reorder from Sortable.</summary>
-    protected void OnCanvasReordered(IList<EditorBlock> reordered)
-    {
-        Blocks = reordered.ToList();
-        MarkDirty();
-        QueuePreviewRefresh();
-    }
-
-    /// <summary>Handle catalog item dropped onto canvas from Sortable palette.</summary>
-    protected void OnCatalogItemTransferred(SortableTransferArgs args)
-    {
-        var catalogId = args.ActiveId;
-        if (!string.IsNullOrEmpty(catalogId))
-        {
-            AddBlock(catalogId);
-        }
-    }
-
-    // ──────────────────────────────────────────────────────────
-    // Markdown  (mirrors renderMarkdown())
-    // ──────────────────────────────────────────────────────────
-
-    protected static string RenderMarkdown(string? content)
-    {
-        if (string.IsNullOrEmpty(content)) return string.Empty;
-
-        var html = content
-            .Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;")   // basic escape
-            ;
-
-        // headings
-        html = Regex.Replace(html, @"^#### (.+)$", "<h4>$1</h4>", RegexOptions.Multiline);
-        html = Regex.Replace(html, @"^### (.+)$",  "<h3>$1</h3>", RegexOptions.Multiline);
-        html = Regex.Replace(html, @"^## (.+)$",   "<h2>$1</h2>", RegexOptions.Multiline);
-        html = Regex.Replace(html, @"^# (.+)$",    "<h1>$1</h1>", RegexOptions.Multiline);
-
-        // inline
-        html = Regex.Replace(html, @"\*\*(.+?)\*\*", "<strong>$1</strong>");
-        html = Regex.Replace(html, @"\*(.+?)\*",      "<em>$1</em>");
-        html = Regex.Replace(html, @"`(.+?)`",         "<code>$1</code>");
-        html = Regex.Replace(html, @"\[([^\]]+)\]\(([^)]+)\)", "<a href=\"$2\">$1</a>");
-
-        // lists
-        html = Regex.Replace(html, @"^- (.+)$", "<li>$1</li>", RegexOptions.Multiline);
-        html = Regex.Replace(html, @"(<li>.+</li>)+", m => $"<ul>{m.Value}</ul>", RegexOptions.Singleline);
-
-        // paragraphs
-        var lines = html.Split('\n');
-        html = string.Concat(lines.Select(l =>
-            l.Trim().Length > 0 && !l.TrimStart().StartsWith('<') ? $"<p>{l}</p>" : l));
-
-        return html;
-    }
-
-    protected void SanitizeHtmlPaste(HtmlEditorPasteEventArgs args)
-    {
-        args.Html = HtmlSanitizer.Sanitize(args.Html);
-    }
-
-    protected async Task RefreshDynamicTemplatePreviewAsync(EditorBlock block)
-    {
-        if (string.IsNullOrWhiteSpace(block.ScribanTemplate))
-        {
-            DynamicTemplatePreviewHtml[block.EditorId] = $"<div class=\"text-sm text-red-600\">{L["Template is required."]}</div>";
             return;
         }
 
-        JsonDocument? data = null;
-        try
-        {
-            data = string.IsNullOrWhiteSpace(block.ScribanDataJson)
-                ? JsonDocument.Parse("{}")
-                : JsonDocument.Parse(block.ScribanDataJson);
-
-            var previewBlock = new DynamicTemplateBlock
-            {
-                DefinitionVersion = 1,
-                InlineTemplate = block.ScribanTemplate,
-                Data = data
-            };
-
-            var result = await PreviewClient.RenderBlockFragmentAsync(previewBlock);
-            DynamicTemplatePreviewHtml[block.EditorId] = result switch
-            {
-                Result<string, AeroError>.Ok ok => ok.Value,
-                Result<string, AeroError>.Failure failure => BuildPreviewError(failure.Error.ToString()),
-                _ => BuildPreviewError(L["Preview failed."])
-            };
-        }
-        catch (JsonException ex)
-        {
-            DynamicTemplatePreviewHtml[block.EditorId] = BuildPreviewError(L["Invalid JSON data: {0}", ex.Message]);
-        }
-        finally
-        {
-            data?.Dispose();
-        }
+        RightSidebarCollapsed = state.RightSidebarCollapsed;
     }
 
-    private static string BuildPreviewError(string message)
-    {
-        return $"<div class=\"text-sm text-red-600\">{System.Net.WebUtility.HtmlEncode(message)}</div>";
-    }
+    private void PersistSidebarState() =>
+        AdminStorage.SetItem(
+            SidebarStateStorageKey,
+            new SidebarState(RightSidebarCollapsed));
 
-    // ──────────────────────────────────────────────────────────
-    // Media selector  (mirrors openMediaSelector / confirmMediaSelection / etc.)
-    // ──────────────────────────────────────────────────────────
-
-    protected void OpenMediaSelector(EditorBlock block, bool isGallery = false, string? context = null)
-    {
-        CurrentMediaBlock = block;
-        IsGalleryMode     = isGallery;
-        MediaContext      = context;
-        NestedMediaTarget = null;
-        MediaModalOpen    = true;
-        InvokeAsync(StateHasChanged);
-    }
-
-    protected void OpenMediaSelectorForNested(EditorBlock parent, int colIndex, NestedBlock nb)
-    {
-        CurrentMediaBlock = parent;
-        IsGalleryMode     = false;
-        MediaContext      = "nested";
-        NestedMediaTarget = nb;
-        MediaModalOpen    = true;
-        InvokeAsync(StateHasChanged);
-    }
-
-    protected void OpenAudioSelector(EditorBlock block)
-    {
-        // Simulate audio selection with a placeholder URL
-        block.Src = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3";
-        ShowToast(L["Audio added"], "success");
-    }
-
-    private async Task OnConfirmMediaSelection(List<MediaItem> items)
-    {
-        await AutoSaveAsync();
-        if (!items.Any()) return;
-
-        if (MediaContext == "background" && CurrentMediaBlock != null)
-        {
-            CurrentMediaBlock.BackgroundImage = items.First().Src;
-        }
-        else if (MediaContext == "video" && CurrentMediaBlock != null)
-        {
-            // Set the URL and auto-load the video (resolves YouTube/Vimeo embeds or direct URL)
-            // LoadVideo handles its own toast — skip the generic one below.
-            CurrentMediaBlock.Url = items.First().Src;
-            LoadVideo(CurrentMediaBlock);
-            MediaModalOpen = false;
-            return;
-        }
-        else if (MediaContext == "nested" && NestedMediaTarget is not null)
-        {
-            NestedMediaTarget.Src = items.First().Src;
-            NestedMediaTarget.Alt = items.First().Alt;
-        }
-        else if (IsGalleryMode && CurrentMediaBlock != null)
-        {
-            CurrentMediaBlock.GalleryImages.AddRange(
-                items.Select(img => new GalleryImage { Src = img.Src, Alt = img.Alt }));
-        }
-        else if (CurrentMediaBlock != null)
-        {
-            CurrentMediaBlock.Src = items.First().Src;
-            CurrentMediaBlock.Alt = items.First().Alt;
-        }
-
-        MediaModalOpen = false;
-        MarkDirty();
-        QueuePreviewRefresh();
-        ShowToast(L["Media added"], "success");
-    }
-
-    protected void RemoveImage(EditorBlock block)
-    {
-        block.Src     = string.Empty;
-        block.Alt     = string.Empty;
-        block.Caption = string.Empty;
-        MarkDirty();
-        QueuePreviewRefresh();
-    }
-
-    // ──────────────────────────────────────────────────────────
-    // Video  (mirrors loadVideo / removeVideo)
-    // ──────────────────────────────────────────────────────────
-
-    protected void LoadVideo(EditorBlock block)
-    {
-        var url      = block.Url;
-        var embedUrl = ResolveVideoEmbed(url);
-
-        if (!string.IsNullOrEmpty(embedUrl))
-        {
-            block.Src = embedUrl;
-            ShowToast(L["Video added"], "success");
-        }
-        else
-        {
-            ShowToast(L["Invalid video URL"], "error");
-        }
-    }
-
-    protected void LoadNestedVideo(NestedBlock nb)
-    {
-        var url      = nb.Url;
-        var embedUrl = ResolveVideoEmbed(url);
-        if (!string.IsNullOrEmpty(embedUrl))
-            nb.Src = embedUrl;
-    }
-
-    protected void RemoveVideo(EditorBlock block)
-    {
-        block.Src = string.Empty;
-        block.Url = string.Empty;
-    }
-
-    private static string ResolveVideoEmbed(string url)
-    {
-        // YouTube
-        var yt = Regex.Match(url, @"(?:youtube\.com/watch\?v=|youtu\.be/)([^&\s]+)");
-        if (yt.Success) return $"https://www.youtube.com/embed/{yt.Groups[1].Value}";
-
-        // Vimeo
-        var vm = Regex.Match(url, @"vimeo\.com/(\d+)");
-        if (vm.Success) return $"https://player.vimeo.com/video/{vm.Groups[1].Value}";
-
-        // Direct
-        if (Regex.IsMatch(url, @"\.(mp4|webm|ogg)$", RegexOptions.IgnoreCase))
-            return url;
-
-        return string.Empty;
-    }
-
-    // ──────────────────────────────────────────────────────────
-    // References  (mirrors getReferenceItems / renderReferencePreview)
-    // ──────────────────────────────────────────────────────────
-
-    protected List<ReferenceItem> GetReferenceItems(string type)
-        => _referenceData.TryGetValue(type, out var items) ? items : [];
-
+    private sealed record SidebarState(bool RightSidebarCollapsed);
     // ──────────────────────────────────────────────────────────
     // Preview  (mirrors togglePreview())
     // ──────────────────────────────────────────────────────────
 
-    protected async Task TogglePreview()
+        /// <summary>
+    /// TogglePreview method.
+    /// </summary>
+protected async Task TogglePreview()
     {
+        if (!PreviewMode && UsesSourceEditor)
+        {
+            await SynchronizeDraftSourceAsync();
+        }
+
         PreviewMode = !PreviewMode;
         if (PreviewMode)
         {
-            SelectedBlockId = null;
-            _previewRefreshVersion++;
+            if (!UsesSourceEditor)
+            {
+                HtmlEditor.Select(null);
+            }
+
             await RefreshPreviewAsync();
         }
+
+        await InvokeAsync(StateHasChanged);
     }
+
+    protected async Task SelectHtmlNodeAsync(long? nodeId)
+    {
+        HtmlEditor.Select(nodeId);
+        HtmlPropertyError = null;
+        ContentListSettingsError = null;
+        if (nodeId is not null)
+        {
+            RightSidebarCollapsed = false;
+            RightSidebarTab = HtmlPageEditorSidebarTab.Inspector;
+            await EnsureSelectedContentScopeMetadataAsync();
+        }
+        else if (RightSidebarTab == HtmlPageEditorSidebarTab.Inspector)
+        {
+            RightSidebarTab = HtmlPageEditorSidebarTab.Elements;
+        }
+
+    }
+
+    protected Task ClearHtmlSelectionAsync() => SelectHtmlNodeAsync(null);
+
+    protected Task AddHtmlElementAsync(string tagName)
+    {
+        var result = HtmlEditor.AddElement(tagName);
+        HandleHtmlEditorResult(result, $"Added <{tagName}>.");
+        return Task.CompletedTask;
+    }
+
+    protected Task AddHtmlLayoutAsync(HtmlLayoutStarterKind kind)
+    {
+        var result = HtmlEditor.AddLayout(kind);
+        HandleHtmlEditorResult(result, "Layout added.");
+        return Task.CompletedTask;
+    }
+
+    protected Task AddHtmlComponentAsync(string key)
+    {
+        var result = HtmlEditor.AddComponent(key);
+        HandleHtmlEditorResult(result, "Component added.");
+        return Task.CompletedTask;
+    }
+
+    protected Task AddRenderedFragmentAsync(PageRenderedFragmentKind kind)
+    {
+        var result = HtmlEditor.AddRenderedFragment(kind, DefaultRenderedFragmentSource(kind));
+        HandleHtmlEditorResult(result, $"{RenderedFragmentDisplayName(kind)} block added.");
+        return result is Result<HtmlNode>.Ok ok
+            ? OpenRenderedFragmentEditorForNodeAsync(ok.Value.NodeId)
+            : Task.CompletedTask;
+    }
+
+    protected Task AddRegisteredFragmentAsync(string key)
+    {
+        var descriptor = RegisteredFragmentDescriptors.FirstOrDefault(candidate =>
+            string.Equals(candidate.Key, key, StringComparison.Ordinal));
+        if (descriptor is null)
+        {
+            ShowToast("The selected registered fragment is no longer available.", "error");
+            return Task.CompletedTask;
+        }
+
+        var result = HtmlEditor.AddRegisteredFragment(key, CreateDefaultParameters(descriptor));
+        HandleHtmlEditorResult(result, $"{descriptor.DisplayName} added.");
+        return result is Result<HtmlNode>.Ok ok
+            ? OpenRegisteredFragmentEditorForNodeAsync(ok.Value.NodeId)
+            : Task.CompletedTask;
+    }
+
+    protected Task OpenHtmlFragmentImportAsync()
+    {
+        HtmlFragmentImportError = null;
+        HtmlFragmentImportOpen = true;
+        return Task.CompletedTask;
+    }
+
+    protected Task CloseHtmlFragmentImportAsync()
+    {
+        HtmlFragmentImportOpen = false;
+        HtmlFragmentImportError = null;
+        return Task.CompletedTask;
+    }
+
+    protected Task ImportHtmlFragmentAsync(string fragment)
+    {
+        var imported = CreateHtmlFragmentImporter().Import(fragment);
+        switch (imported)
+        {
+            case Result<HtmlPageContent>.Ok ok:
+            {
+                var inserted = HtmlEditor.InsertImportedFragment(ok.Value);
+                if (inserted is Result<IReadOnlyList<HtmlNode>>.Failure failure)
+                {
+                    HtmlFragmentImportError = FormatError(failure.Error);
+                    return Task.CompletedTask;
+                }
+
+                HtmlFragmentImportOpen = false;
+                HtmlFragmentImportError = null;
+                MarkDirty();
+                ShowToast("HTML imported.", "success");
+                break;
+            }
+            case Result<HtmlPageContent>.Failure failure:
+                HtmlFragmentImportError = FormatError(failure.Error);
+                break;
+            default:
+                HtmlFragmentImportError = "The HTML fragment could not be imported.";
+                break;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    protected Task OpenMarkdownImportAsync()
+    {
+        MarkdownMode = MarkdownInterchangeMode.Import;
+        MarkdownInterchangeText = string.Empty;
+        MarkdownInterchangeError = null;
+        MarkdownInterchangeOpen = true;
+        return Task.CompletedTask;
+    }
+
+    protected Task OpenMarkdownExportAsync()
+    {
+        MarkdownMode = MarkdownInterchangeMode.Export;
+        MarkdownInterchangeOpen = true;
+
+        var exported = CreateMarkdownInterchangeAdapter().Export(HtmlEditor.Content);
+        switch (exported)
+        {
+            case Result<string>.Ok ok:
+                MarkdownInterchangeText = ok.Value;
+                MarkdownInterchangeError = null;
+                break;
+            case Result<string>.Failure failure:
+                MarkdownInterchangeText = string.Empty;
+                MarkdownInterchangeError = FormatError(failure.Error);
+                break;
+            default:
+                MarkdownInterchangeText = string.Empty;
+                MarkdownInterchangeError = "The page could not be exported to Markdown.";
+                break;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    protected Task CloseMarkdownInterchangeAsync()
+    {
+        MarkdownInterchangeOpen = false;
+        MarkdownInterchangeText = string.Empty;
+        MarkdownInterchangeError = null;
+        return Task.CompletedTask;
+    }
+
+    protected Task ImportMarkdownAsync(string markdown)
+    {
+        var imported = CreateMarkdownInterchangeAdapter().Import(markdown);
+        switch (imported)
+        {
+            case Result<HtmlPageContent>.Ok ok:
+            {
+                var inserted = HtmlEditor.InsertImportedFragment(ok.Value);
+                if (inserted is Result<IReadOnlyList<HtmlNode>>.Failure failure)
+                {
+                    MarkdownInterchangeError = FormatError(failure.Error);
+                    return Task.CompletedTask;
+                }
+
+                MarkdownInterchangeOpen = false;
+                MarkdownInterchangeText = string.Empty;
+                MarkdownInterchangeError = null;
+                MarkDirty();
+                ShowToast("Markdown imported.", "success");
+                break;
+            }
+            case Result<HtmlPageContent>.Failure failure:
+                MarkdownInterchangeError = FormatError(failure.Error);
+                break;
+            default:
+                MarkdownInterchangeError = "The Markdown content could not be imported.";
+                break;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    protected Task MoveHtmlNodeAsync(HtmlSortMoveIntent intent)
+    {
+        var result = HtmlEditor.MoveRelative(intent.NodeId, intent.TargetNodeId, intent.Placement);
+        HandleHtmlEditorResult(result, null);
+        return Task.CompletedTask;
+    }
+
+    protected Task InsertHtmlPaletteItemAsync(HtmlPaletteInsertIntent intent)
+    {
+        Result<HtmlNode> result = intent.ItemKind switch
+        {
+            HtmlPaletteItemKind.Element => HtmlEditor.AddElementRelative(
+                intent.ItemValue,
+                intent.TargetNodeId,
+                intent.Placement),
+            HtmlPaletteItemKind.Layout when Enum.TryParse<HtmlLayoutStarterKind>(
+                intent.ItemValue,
+                true,
+                out var layoutKind) => HtmlEditor.AddLayoutRelative(
+                    layoutKind,
+                    intent.TargetNodeId,
+                    intent.Placement),
+            HtmlPaletteItemKind.Component when HtmlComponentCatalog.TryGet(intent.ItemValue, out _) => HtmlEditor.AddComponentRelative(
+                    intent.ItemValue,
+                    intent.TargetNodeId,
+                    intent.Placement),
+            HtmlPaletteItemKind.ContentList
+                or HtmlPaletteItemKind.ContentItem
+                or HtmlPaletteItemKind.ContentField
+                when HtmlContentPaletteRequest.TryParse(
+                    intent.ItemKind,
+                    intent.ItemValue,
+                    out var contentRequest) => InsertContentPaletteItemRelative(
+                        contentRequest!,
+                    intent.TargetNodeId,
+                    intent.Placement),
+            HtmlPaletteItemKind.RenderedFragment when Enum.TryParse<PageRenderedFragmentKind>(
+                intent.ItemValue,
+                true,
+                out var fragmentKind) => HtmlEditor.AddRenderedFragmentRelative(
+                    fragmentKind,
+                    DefaultRenderedFragmentSource(fragmentKind),
+                    intent.TargetNodeId,
+                    intent.Placement),
+            HtmlPaletteItemKind.RegisteredFragment
+                when RegisteredFragmentDescriptors.FirstOrDefault(descriptor =>
+                    string.Equals(descriptor.Key, intent.ItemValue, StringComparison.Ordinal)) is { } descriptor
+                => HtmlEditor.AddRegisteredFragmentRelative(
+                    descriptor.Key,
+                    CreateDefaultParameters(descriptor),
+                    intent.TargetNodeId,
+                    intent.Placement),
+            _ => AeroError.ValidationError(["The dragged palette item is not supported."])
+        };
+
+        var successMessage = intent.ItemKind switch
+        {
+            HtmlPaletteItemKind.Layout => "Layout added.",
+            HtmlPaletteItemKind.Component => "Component added.",
+            HtmlPaletteItemKind.ContentList
+                or HtmlPaletteItemKind.ContentItem
+                or HtmlPaletteItemKind.ContentField => ContentPaletteSuccessMessage(intent.ItemKind),
+            HtmlPaletteItemKind.RenderedFragment when Enum.TryParse<PageRenderedFragmentKind>(
+                intent.ItemValue,
+                true,
+                out var insertedFragmentKind) => $"{RenderedFragmentDisplayName(insertedFragmentKind)} block added.",
+            HtmlPaletteItemKind.RegisteredFragment => $"{RegisteredFragmentDisplayName(intent.ItemValue)} added.",
+            _ => $"Added <{intent.ItemValue}>."
+        };
+        HandleHtmlEditorResult(result, successMessage);
+        return result is Result<HtmlNode>.Ok inserted
+            ? intent.ItemKind switch
+            {
+                HtmlPaletteItemKind.RenderedFragment => OpenRenderedFragmentEditorForNodeAsync(inserted.Value.NodeId),
+                HtmlPaletteItemKind.RegisteredFragment => OpenRegisteredFragmentEditorForNodeAsync(inserted.Value.NodeId),
+                _ => Task.CompletedTask
+            }
+            : Task.CompletedTask;
+    }
+
+    protected Task RemoveSelectedHtmlNodeAsync()
+    {
+        var result = HtmlEditor.RemoveSelected();
+        HandleHtmlEditorResult(result, "Element removed.");
+        if (result is Result<HtmlNode>.Ok)
+        {
+            HtmlElementEditorOpen = false;
+            if (RightSidebarTab == HtmlPageEditorSidebarTab.Inspector)
+            {
+                RightSidebarTab = HtmlPageEditorSidebarTab.Elements;
+            }
+        }
+        return Task.CompletedTask;
+    }
+
+    protected Task DuplicateSelectedHtmlNodeAsync()
+    {
+        var result = HtmlEditor.DuplicateSelected();
+        HandleHtmlEditorResult(result, "Element duplicated.");
+        return Task.CompletedTask;
+    }
+
+    protected Task ApplyHtmlEditorCommandAsync(HtmlEditorCommandKind command) => command switch
+    {
+        HtmlEditorCommandKind.Undo when HtmlEditor.CanUndo => UndoHtmlChangeAsync(),
+        HtmlEditorCommandKind.Redo when HtmlEditor.CanRedo => RedoHtmlChangeAsync(),
+        HtmlEditorCommandKind.MoveUp when HtmlEditor.CanMoveSelectedUp => MoveSelectedHtmlNodeUpAsync(),
+        HtmlEditorCommandKind.MoveDown when HtmlEditor.CanMoveSelectedDown => MoveSelectedHtmlNodeDownAsync(),
+        HtmlEditorCommandKind.Duplicate => DuplicateSelectedHtmlNodeAsync(),
+        HtmlEditorCommandKind.Edit => OpenSelectedHtmlElementEditorAsync(),
+        HtmlEditorCommandKind.Delete => RemoveSelectedHtmlNodeAsync(),
+        _ => Task.CompletedTask
+    };
+
+    protected Task MoveSelectedHtmlNodeUpAsync()
+    {
+        var result = HtmlEditor.MoveSelectedUp();
+        HandleHtmlEditorResult(result, "Element moved up.");
+        return Task.CompletedTask;
+    }
+
+    protected Task MoveSelectedHtmlNodeDownAsync()
+    {
+        var result = HtmlEditor.MoveSelectedDown();
+        HandleHtmlEditorResult(result, "Element moved down.");
+        return Task.CompletedTask;
+    }
+
+    protected Task UndoHtmlChangeAsync()
+    {
+        var result = HtmlEditor.Undo();
+        HandleHtmlEditorResult(result, "Change undone.");
+        return Task.CompletedTask;
+    }
+
+    protected Task RedoHtmlChangeAsync()
+    {
+        var result = HtmlEditor.Redo();
+        HandleHtmlEditorResult(result, "Change redone.");
+        return Task.CompletedTask;
+    }
+
+    protected Task ApplyHtmlPropertiesAsync(HtmlNodeProperties properties)
+    {
+        var result = HtmlEditor.UpdateSelectedProperties(properties);
+        switch (result)
+        {
+            case Result<HtmlNode>.Ok:
+                HtmlPropertyError = null;
+                MarkDirty();
+                ShowToast(L["Element updated."], "success");
+                break;
+            case Result<HtmlNode>.Failure failure:
+                HtmlPropertyError = FormatError(failure.Error);
+                ShowToast(HtmlPropertyError, "error");
+                break;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    protected Task OpenHtmlRichTextEditorAsync()
+    {
+        HtmlElementEditorOpen = false;
+        HtmlRichTextError = null;
+        HtmlRichTextEditorOpen = HtmlEditor.SelectedNode is not null;
+        return Task.CompletedTask;
+    }
+
+    protected Task OpenHtmlRichTextForNodeAsync(long nodeId)
+    {
+        HtmlEditor.Select(nodeId);
+        HtmlPropertyError = null;
+        RightSidebarCollapsed = false;
+        RightSidebarTab = HtmlPageEditorSidebarTab.Inspector;
+
+        var node = HtmlEditor.SelectedNode;
+        var converter = new TiptapInlineContentConverter();
+        HtmlRichTextEditorOpen = node is not null
+            && SelectedHtmlDefinition?.ChildModel is HtmlChildModel.Phrasing
+            && converter.CanEdit(node);
+        HtmlRichTextError = null;
+        return Task.CompletedTask;
+    }
+
+    protected Task OpenHtmlElementEditorForNodeAsync(long nodeId)
+    {
+        HtmlEditor.Select(nodeId);
+        if (SelectedRenderedFragment is not null)
+        {
+            return OpenRenderedFragmentEditorForNodeAsync(nodeId);
+        }
+
+        if (SelectedRegisteredFragment is not null)
+        {
+            return OpenRegisteredFragmentEditorForNodeAsync(nodeId);
+        }
+
+        HtmlPropertyError = null;
+        HtmlRichTextEditorOpen = false;
+        RightSidebarCollapsed = false;
+        RightSidebarTab = HtmlPageEditorSidebarTab.Inspector;
+        HtmlElementEditorOpen = HtmlEditor.SelectedNode is { Kind: HtmlNodeKind.Element }
+            && SelectedHtmlDefinition is not null;
+        return Task.CompletedTask;
+    }
+
+    protected Task OpenSelectedHtmlElementEditorAsync() => HtmlEditor.SelectedNodeId is { } nodeId
+        ? OpenHtmlElementEditorForNodeAsync(nodeId)
+        : Task.CompletedTask;
+
+    protected Task OpenRegisteredFragmentEditorForNodeAsync(long nodeId)
+    {
+        HtmlEditor.Select(nodeId);
+        HtmlElementEditorOpen = false;
+        HtmlRichTextEditorOpen = false;
+        MarkdownFragmentEditorOpen = false;
+        CustomHtmlFragmentEditorOpen = false;
+        ScribanFragmentEditorOpen = false;
+        RegisteredFragmentEditorOpen = false;
+        RegisteredFragmentError = null;
+
+        if (SelectedRegisteredFragment is null || SelectedRegisteredFragmentDescriptor is null)
+        {
+            RegisteredFragmentError = "The selected registered fragment or its provider is unavailable.";
+            RegisteredFragmentEditorOpen = false;
+            return Task.CompletedTask;
+        }
+
+        RegisteredFragmentEditorOpen = true;
+        RightSidebarCollapsed = false;
+        RightSidebarTab = HtmlPageEditorSidebarTab.Inspector;
+        return Task.CompletedTask;
+    }
+
+    protected Task CloseRegisteredFragmentEditorAsync()
+    {
+        RegisteredFragmentEditorOpen = false;
+        RegisteredFragmentError = null;
+        return Task.CompletedTask;
+    }
+
+    protected async Task ApplyRegisteredFragmentParametersAsync(
+        IReadOnlyDictionary<string, JsonElement> parameters)
+    {
+        if (SelectedRegisteredFragment is not { } fragment)
+        {
+            RegisteredFragmentError = "The selected registered fragment no longer exists.";
+            return;
+        }
+
+        var updated = fragment with
+        {
+            Parameters = parameters.ToDictionary(
+                parameter => parameter.Key,
+                parameter => parameter.Value.Clone(),
+                StringComparer.Ordinal)
+        };
+        var fragments = (HtmlEditor.Composition.RegisteredFragments ?? [])
+            .Select(candidate => candidate.NodeId == fragment.NodeId ? updated : candidate)
+            .ToArray();
+        var candidateComposition = HtmlEditor.Composition with { RegisteredFragments = fragments };
+        var culture = LoadedPage?.Culture
+            ?? CurrentSite?.DefaultCulture
+            ?? CultureInfo.CurrentUICulture.Name;
+        var preview = await PreviewClient.RenderPageFragmentAsync(
+            HtmlEditor.Content,
+            candidateComposition,
+            culture);
+        if (preview is Result<string, AeroError>.Failure previewFailure)
+        {
+            RegisteredFragmentError = FormatError(previewFailure.Error);
+            return;
+        }
+
+        var result = HtmlEditor.UpdateRegisteredFragmentParameters(fragment.NodeId, parameters);
+        switch (result)
+        {
+            case Result<PageRegisteredFragment>.Ok:
+                RegisteredFragmentEditorOpen = false;
+                RegisteredFragmentError = null;
+                MarkDirty();
+                ShowToast("Registered fragment updated.", "success");
+                break;
+            case Result<PageRegisteredFragment>.Failure failure:
+                RegisteredFragmentError = FormatError(failure.Error);
+                break;
+        }
+    }
+
+    private static IReadOnlyDictionary<string, JsonElement> CreateDefaultParameters(
+        PageRegisteredFragmentDescriptor descriptor) => descriptor.Parameters
+        .Where(parameter => parameter.DefaultValue.HasValue)
+        .ToDictionary(
+            parameter => parameter.Name,
+            parameter => parameter.DefaultValue!.Value.Clone(),
+            StringComparer.Ordinal);
+
+    private string RegisteredFragmentDisplayName(string key) =>
+        RegisteredFragmentDescriptors.FirstOrDefault(descriptor =>
+            string.Equals(descriptor.Key, key, StringComparison.Ordinal))?.DisplayName
+        ?? key;
+
+    protected Task CloseHtmlElementEditorAsync()
+    {
+        HtmlElementEditorOpen = false;
+        HtmlPropertyError = null;
+        return Task.CompletedTask;
+    }
+
+    protected Task CloseHtmlRichTextEditorAsync()
+    {
+        HtmlRichTextEditorOpen = false;
+        HtmlRichTextError = null;
+        return Task.CompletedTask;
+    }
+
+    protected Task OpenRenderedFragmentEditorForNodeAsync(long nodeId)
+    {
+        HtmlEditor.Select(nodeId);
+        HtmlElementEditorOpen = false;
+        HtmlRichTextEditorOpen = false;
+        MarkdownFragmentEditorOpen = false;
+        CustomHtmlFragmentEditorOpen = false;
+        ScribanFragmentEditorOpen = false;
+        RegisteredFragmentEditorOpen = false;
+        MarkdownFragmentError = null;
+        MarkdownFragmentInitialHtml = string.Empty;
+
+        var fragment = SelectedRenderedFragment;
+        if (fragment is null)
+        {
+            MarkdownFragmentError = "The selected rendered fragment does not have an available editor.";
+            return Task.CompletedTask;
+        }
+
+        if (fragment.Kind == PageRenderedFragmentKind.CustomHtml)
+        {
+            CustomHtmlFragmentInitialSource = fragment.Source;
+            CustomHtmlFragmentError = null;
+            CustomHtmlFragmentEditorOpen = true;
+            RightSidebarCollapsed = false;
+            RightSidebarTab = HtmlPageEditorSidebarTab.Inspector;
+            return Task.CompletedTask;
+        }
+
+        if (fragment.Kind is PageRenderedFragmentKind.Scriban
+            or PageRenderedFragmentKind.SharpTs
+            or PageRenderedFragmentKind.Htmx)
+        {
+            ScribanFragmentInitialSource = fragment.Source;
+            ScribanFragmentError = null;
+            ScribanFragmentEditorOpen = true;
+            RightSidebarCollapsed = false;
+            RightSidebarTab = HtmlPageEditorSidebarTab.Inspector;
+            return Task.CompletedTask;
+        }
+
+        if (fragment.Kind != PageRenderedFragmentKind.Markdown)
+        {
+            MarkdownFragmentError = "The selected rendered fragment does not have an available editor.";
+            return Task.CompletedTask;
+        }
+
+        var imported = CreateMarkdownInterchangeAdapter().Import(fragment.Source);
+        if (imported is Result<HtmlPageContent>.Failure importFailure)
+        {
+            MarkdownFragmentError = FormatError(importFailure.Error);
+            return Task.CompletedTask;
+        }
+
+        var rendered = CreateHtmlStaticRenderer().Render(
+            ((Result<HtmlPageContent>.Ok)imported).Value);
+        if (rendered is Result<string>.Failure renderFailure)
+        {
+            MarkdownFragmentError = FormatError(renderFailure.Error);
+            return Task.CompletedTask;
+        }
+
+        MarkdownFragmentInitialHtml = ((Result<string>.Ok)rendered).Value;
+        MarkdownFragmentEditorOpen = true;
+        RightSidebarCollapsed = false;
+        RightSidebarTab = HtmlPageEditorSidebarTab.Inspector;
+        return Task.CompletedTask;
+    }
+
+    protected Task CloseMarkdownFragmentEditorAsync()
+    {
+        MarkdownFragmentEditorOpen = false;
+        MarkdownFragmentInitialHtml = string.Empty;
+        MarkdownFragmentError = null;
+        return Task.CompletedTask;
+    }
+
+    protected Task ApplyMarkdownFragmentHtmlAsync(string html)
+    {
+        if (SelectedRenderedFragment is not { Kind: PageRenderedFragmentKind.Markdown } fragment)
+        {
+            MarkdownFragmentError = "The selected Markdown fragment no longer exists.";
+            return Task.CompletedTask;
+        }
+
+        var imported = CreateHtmlFragmentImporter().Import(html);
+        if (imported is Result<HtmlPageContent>.Failure importFailure)
+        {
+            MarkdownFragmentError = FormatError(importFailure.Error);
+            return Task.CompletedTask;
+        }
+
+        var exported = CreateMarkdownInterchangeAdapter().Export(
+            ((Result<HtmlPageContent>.Ok)imported).Value);
+        if (exported is Result<string>.Failure exportFailure)
+        {
+            MarkdownFragmentError = FormatError(exportFailure.Error);
+            return Task.CompletedTask;
+        }
+
+        var updated = HtmlEditor.UpdateRenderedFragmentSource(
+            fragment.NodeId,
+            ((Result<string>.Ok)exported).Value);
+        switch (updated)
+        {
+            case Result<PageRenderedFragment>.Ok:
+                MarkdownFragmentEditorOpen = false;
+                MarkdownFragmentInitialHtml = string.Empty;
+                MarkdownFragmentError = null;
+                MarkDirty();
+                ShowToast("Markdown block updated.", "success");
+                break;
+            case Result<PageRenderedFragment>.Failure failure:
+                MarkdownFragmentError = FormatError(failure.Error);
+                break;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    protected Task ApplyMarkdownFragmentSourceAsync(string source)
+    {
+        if (SelectedRenderedFragment is not { Kind: PageRenderedFragmentKind.Markdown } fragment)
+        {
+            MarkdownFragmentError = "The selected Markdown fragment no longer exists.";
+            return Task.CompletedTask;
+        }
+
+        var conversion = ConvertMarkdownSourceToHtml(source);
+        if (!conversion.Succeeded)
+        {
+            MarkdownFragmentError = conversion.ErrorMessage;
+            return Task.CompletedTask;
+        }
+
+        var updated = HtmlEditor.UpdateRenderedFragmentSource(fragment.NodeId, source);
+        switch (updated)
+        {
+            case Result<PageRenderedFragment>.Ok:
+                MarkdownFragmentEditorOpen = false;
+                MarkdownFragmentInitialHtml = string.Empty;
+                MarkdownFragmentError = null;
+                MarkDirty();
+                ShowToast("Markdown block updated.", "success");
+                break;
+            case Result<PageRenderedFragment>.Failure failure:
+                MarkdownFragmentError = FormatError(failure.Error);
+                break;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    protected FragmentSourceConversionResult ConvertMarkdownSourceToHtml(string markdown)
+    {
+        var imported = CreateMarkdownInterchangeAdapter().Import(markdown);
+        if (imported is Result<HtmlPageContent>.Failure importFailure)
+        {
+            return FragmentSourceConversionResult.Failure(FormatError(importFailure.Error));
+        }
+
+        var rendered = CreateHtmlStaticRenderer().Render(
+            ((Result<HtmlPageContent>.Ok)imported).Value);
+        return rendered switch
+        {
+            Result<string>.Ok ok => FragmentSourceConversionResult.Success(ok.Value),
+            Result<string>.Failure failure =>
+                FragmentSourceConversionResult.Failure(FormatError(failure.Error)),
+            _ => FragmentSourceConversionResult.Failure("The Markdown source could not be rendered.")
+        };
+    }
+
+    protected FragmentSourceConversionResult ConvertMarkdownHtmlToSource(string html)
+    {
+        var imported = CreateHtmlFragmentImporter().Import(html);
+        if (imported is Result<HtmlPageContent>.Failure importFailure)
+        {
+            return FragmentSourceConversionResult.Failure(FormatError(importFailure.Error));
+        }
+
+        var exported = CreateMarkdownInterchangeAdapter().Export(
+            ((Result<HtmlPageContent>.Ok)imported).Value);
+        return exported switch
+        {
+            Result<string>.Ok ok => FragmentSourceConversionResult.Success(ok.Value),
+            Result<string>.Failure failure =>
+                FragmentSourceConversionResult.Failure(FormatError(failure.Error)),
+            _ => FragmentSourceConversionResult.Failure("The visual content could not be converted to Markdown.")
+        };
+    }
+
+    protected Task CloseCustomHtmlFragmentEditorAsync()
+    {
+        CustomHtmlFragmentEditorOpen = false;
+        CustomHtmlFragmentInitialSource = string.Empty;
+        CustomHtmlFragmentError = null;
+        return Task.CompletedTask;
+    }
+
+    protected Task ApplyCustomHtmlFragmentSourceAsync(string source)
+    {
+        if (SelectedRenderedFragment is not { Kind: PageRenderedFragmentKind.CustomHtml } fragment)
+        {
+            CustomHtmlFragmentError = "The selected Custom HTML fragment no longer exists.";
+            return Task.CompletedTask;
+        }
+
+        var imported = CreateHtmlFragmentImporter().Import(source);
+        if (imported is Result<HtmlPageContent>.Failure importFailure)
+        {
+            CustomHtmlFragmentError = FormatError(importFailure.Error);
+            return Task.CompletedTask;
+        }
+
+        var updated = HtmlEditor.UpdateRenderedFragmentSource(fragment.NodeId, source);
+        switch (updated)
+        {
+            case Result<PageRenderedFragment>.Ok:
+                CustomHtmlFragmentEditorOpen = false;
+                CustomHtmlFragmentInitialSource = string.Empty;
+                CustomHtmlFragmentError = null;
+                MarkDirty();
+                ShowToast("Custom HTML block updated.", "success");
+                break;
+            case Result<PageRenderedFragment>.Failure failure:
+                CustomHtmlFragmentError = FormatError(failure.Error);
+                break;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    protected Task CloseScribanFragmentEditorAsync()
+    {
+        ScribanFragmentEditorOpen = false;
+        ScribanFragmentInitialSource = string.Empty;
+        ScribanFragmentError = null;
+        return Task.CompletedTask;
+    }
+
+    protected async Task ApplyScribanFragmentSourceAsync(string source)
+    {
+        if (SelectedRenderedFragment is not
+            {
+                Kind: PageRenderedFragmentKind.Scriban
+                    or PageRenderedFragmentKind.SharpTs
+                    or PageRenderedFragmentKind.Htmx
+            } fragment)
+        {
+            ScribanFragmentError = "The selected source fragment no longer exists.";
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(source)
+            || source.Length > PageRenderedFragment.MaximumSourceLength)
+        {
+            var displayName = RenderedFragmentDisplayName(fragment.Kind);
+            ScribanFragmentError = string.IsNullOrWhiteSpace(source)
+                ? $"{displayName} source cannot be empty."
+                : $"{displayName} source cannot exceed {PageRenderedFragment.MaximumSourceLength} characters.";
+            return;
+        }
+
+        var fragments = (HtmlEditor.Composition.RenderedFragments ?? [])
+            .Select(candidate => candidate.NodeId == fragment.NodeId
+                ? candidate with { Source = source }
+                : candidate)
+            .ToArray();
+        var candidateComposition = HtmlEditor.Composition with { RenderedFragments = fragments };
+        var culture = LoadedPage?.Culture
+            ?? CurrentSite?.DefaultCulture
+            ?? CultureInfo.CurrentUICulture.Name;
+        var preview = await PreviewClient.RenderPageFragmentAsync(
+            HtmlEditor.Content,
+            candidateComposition,
+            culture);
+        if (preview is Result<string, AeroError>.Failure previewFailure)
+        {
+            ScribanFragmentError = FormatError(previewFailure.Error);
+            return;
+        }
+
+        var updated = HtmlEditor.UpdateRenderedFragmentSource(fragment.NodeId, source);
+        switch (updated)
+        {
+            case Result<PageRenderedFragment>.Ok:
+                ScribanFragmentEditorOpen = false;
+                ScribanFragmentInitialSource = string.Empty;
+                ScribanFragmentError = null;
+                MarkDirty();
+                ShowToast($"{RenderedFragmentDisplayName(fragment.Kind)} block updated.", "success");
+                break;
+            case Result<PageRenderedFragment>.Failure failure:
+                ScribanFragmentError = FormatError(failure.Error);
+                break;
+        }
+    }
+
+    private static string DefaultRenderedFragmentSource(PageRenderedFragmentKind kind) => kind switch
+    {
+        PageRenderedFragmentKind.Markdown => "## Markdown block\n\nStart writing here.",
+        PageRenderedFragmentKind.CustomHtml => "<p>Custom HTML block</p>",
+        PageRenderedFragmentKind.Scriban => "<p>Site {{ site.id }} · {{ page.culture }}</p>",
+        PageRenderedFragmentKind.SharpTs => """
+            export function render(context: any) {
+                return html`<p>${context.page.title}</p>`;
+            }
+            """,
+        PageRenderedFragmentKind.Htmx => """
+            <section>
+              <button type="button" hx-get="/api/example" hx-target="#htmx-result">Load content</button>
+              <div id="htmx-result" aria-live="polite"></div>
+            </section>
+            """,
+        _ => "Rendered block"
+    };
+
+    private static string RenderedFragmentDisplayName(PageRenderedFragmentKind kind) => kind switch
+    {
+        PageRenderedFragmentKind.CustomHtml => "Custom HTML",
+        PageRenderedFragmentKind.SharpTs => "TS",
+        PageRenderedFragmentKind.Htmx => "HTMX",
+        _ => kind.ToString()
+    };
+
+    private static string RenderedFragmentLanguage(PageRenderedFragmentKind kind) => kind switch
+    {
+        PageRenderedFragmentKind.SharpTs => "typescript",
+        PageRenderedFragmentKind.Htmx => "html",
+        _ => "liquid"
+    };
+
+    protected Task ApplyHtmlRichTextAsync(IReadOnlyList<HtmlNode> children)
+    {
+        var result = HtmlEditor.UpdateSelectedChildren(children);
+        switch (result)
+        {
+            case Result<HtmlNode>.Ok:
+                HtmlRichTextEditorOpen = false;
+                HtmlRichTextError = null;
+                MarkDirty();
+                ShowToast(L["Text updated."], "success");
+                break;
+            case Result<HtmlNode>.Failure failure:
+                HtmlRichTextError = FormatError(failure.Error);
+                ShowToast(HtmlRichTextError, "error");
+                break;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    protected Task ApplyHtmlCollectionActionAsync(HtmlCollectionActionKind action)
+    {
+        var result = HtmlEditor.ApplySelectedCollectionAction(action);
+        var successMessage = action switch
+        {
+            HtmlCollectionActionKind.AddListItem => "List item added.",
+            HtmlCollectionActionKind.AddTableRow => "Table row added.",
+            HtmlCollectionActionKind.AddTableColumn => "Table column added.",
+            HtmlCollectionActionKind.AddMediaSource => "Media source added.",
+            HtmlCollectionActionKind.AddMediaTrack => "Caption track added.",
+            HtmlCollectionActionKind.AddFormInput => "Text field added.",
+            HtmlCollectionActionKind.AddFormTextArea => "Text area added.",
+            HtmlCollectionActionKind.AddFormSelect => "Choice list added.",
+            HtmlCollectionActionKind.AddSelectOption => "Choice added.",
+            _ => "Structure updated."
+        };
+        HandleHtmlEditorResult(result, successMessage);
+        return Task.CompletedTask;
+    }
+
+    protected Task OpenHtmlMediaSelectorAsync(HtmlMediaTargetKind target)
+    {
+        _htmlMediaTarget = target;
+        HtmlMediaSelectorOpen = HtmlEditor.SelectedNode is not null;
+        return Task.CompletedTask;
+    }
+
+    protected Task CloseHtmlMediaSelectorAsync()
+    {
+        HtmlMediaSelectorOpen = false;
+        _htmlMediaTarget = null;
+        return Task.CompletedTask;
+    }
+
+    protected Task ApplyHtmlMediaSelectionAsync(List<MediaItem> selectedItems)
+    {
+        var selectedMedia = selectedItems.FirstOrDefault();
+        var selectedNode = HtmlEditor.SelectedNode;
+        if (selectedMedia is null || selectedNode is null || _htmlMediaTarget is null)
+        {
+            return CloseHtmlMediaSelectorAsync();
+        }
+
+        var properties = HtmlMediaPropertyMapper.Map(
+            selectedNode,
+            _htmlMediaTarget.Value,
+            selectedMedia.Src,
+            selectedMedia.Alt);
+
+        var result = HtmlEditor.UpdateSelectedProperties(properties);
+        switch (result)
+        {
+            case Result<HtmlNode>.Ok:
+                HtmlPropertyError = null;
+                MarkDirty();
+                ShowToast(L["Media selected."], "success");
+                HtmlMediaSelectorOpen = false;
+                _htmlMediaTarget = null;
+                break;
+            case Result<HtmlNode>.Failure failure:
+                HtmlPropertyError = FormatError(failure.Error);
+                ShowToast(HtmlPropertyError, "error");
+                break;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private void HandleHtmlEditorResult<T>(Result<T> result, string? successMessage)
+    {
+        switch (result)
+        {
+            case Result<T>.Ok:
+                MarkDirty();
+                if (!string.IsNullOrWhiteSpace(successMessage))
+                {
+                    ShowToast(L[successMessage], "success");
+                }
+                break;
+            case Result<T>.Failure failure:
+                ShowToast(FormatError(failure.Error), "error");
+                break;
+        }
+    }
+
+    private async Task<bool> BindPageOwnerStyleProfileAsync(long siteId)
+    {
+        if (siteId <= 0)
+        {
+            return FailSiteStyleProfile("The page does not identify an owning site.");
+        }
+
+        if (CurrentSite?.Id != siteId)
+        {
+            var ownerSite = await LoadSiteByIdAsync(siteId);
+            if (ownerSite is null)
+            {
+                return FailSiteStyleProfile(
+                    $"The page's owning site ({siteId}) could not be loaded.");
+            }
+
+            CurrentSite = ownerSite;
+            _siteStyleProfile = null;
+            _styleProfileResolutionAttempted = false;
+            _previewBaseUri = ResolvePreviewBaseUri(ownerSite) ?? NavManager.BaseUri;
+        }
+
+        return await EnsureSiteStyleProfileAsync();
+    }
+
+    private async Task<bool> EnsureSiteStyleProfileAsync()
+    {
+        if (_siteStyleProfile is not null)
+        {
+            return true;
+        }
+
+        if (CurrentSite is null)
+        {
+            CurrentSite = await ResolveCurrentSiteAsync();
+        }
+
+        if (CurrentSite is null)
+        {
+            return FailSiteStyleProfile("Select a site before editing page styles.");
+        }
+
+        if (_styleProfileResolutionAttempted)
+        {
+            return false;
+        }
+
+        _styleProfileResolutionAttempted = true;
+        if (CurrentSite.StyleProfile is null)
+        {
+            return FailSiteStyleProfile(
+                $"Site {CurrentSite.Id} does not have a style profile.");
+        }
+
+        var settings = new StyleProfileSettings
+        {
+            Revision = CurrentSite.StyleProfile.Revision,
+            SmallScreenBreakpointRem = CurrentSite.StyleProfile.SmallScreenBreakpointRem,
+            ColorTokens = (CurrentSite.StyleProfile.ColorTokens ?? [])
+                .Select(static token => new StyleColorToken
+                {
+                    Name = token.Name,
+                    HexValue = token.HexValue
+                })
+                .ToList()
+        };
+
+        var profileResult = NativeStyleProfileFactory.Create(CurrentSite.Id, settings);
+        if (profileResult is Result<NativeStyleProfile, AeroError>.Failure failure)
+        {
+            return FailSiteStyleProfile(
+                $"The selected site's style profile is invalid: {FormatError(failure.Error)}");
+        }
+
+        _siteStyleProfile = ((Result<NativeStyleProfile, AeroError>.Ok)profileResult).Value;
+        HtmlEditor = CreateHtmlEditorSession(
+            HtmlEditor.Content,
+            _siteStyleProfile,
+            HtmlEditor.Composition);
+        HtmlPropertyError = null;
+        return true;
+    }
+
+    private bool FailSiteStyleProfile(string message)
+    {
+        HtmlPropertyError = message;
+        if (!Toasts.Any(toast => string.Equals(toast.Message, message, StringComparison.Ordinal)))
+        {
+            ShowToast(message, "error");
+        }
+
+        return false;
+    }
+
+    private static string FormatError(AeroError error) => error switch
+    {
+        AeroError.Validation validation => string.Join("; ", validation.Errors),
+        AeroError.NotAllowed notAllowed => notAllowed.msg,
+        AeroError.NotFound notFound => notFound.msg,
+        AeroError.Conflict conflict => conflict.msg,
+        AeroError.Timeout timeout => timeout.msg,
+        AeroError.Error general => general.msg,
+        _ => error.ToString()
+    };
 
     private void QueuePreviewRefresh()
     {
@@ -1180,7 +2055,23 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
 
         try
         {
-            var result = await PreviewClient.RenderPageFragmentAsync(blocks: Blocks, ct: cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            await SynchronizeDraftSourceAsync();
+            var culture = LoadedPage?.Culture
+                ?? CurrentSite?.DefaultCulture
+                ?? CultureInfo.CurrentUICulture.Name;
+            var result = await PreviewClient.RenderPageFragmentAsync(
+                new PreviewPageFragmentRequest(
+                    Content: HtmlEditor.Content,
+                    Composition: HtmlEditor.Composition,
+                    Culture: culture,
+                    RendererId: RendererId,
+                    PageId: Id,
+                    Title: PageTitle,
+                    Slug: PageSlug,
+                    Path: BuildCurrentPreviewPath(),
+                    Source: UsesSourceEditor ? DraftSource : null),
+                cancellationToken);
             switch (result)
             {
                 case Result<string, AeroError>.Ok ok:
@@ -1188,7 +2079,7 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
                     break;
                 case Result<string, AeroError>.Failure failure:
                     PreviewHtml = null;
-                    PreviewError = failure.Error.ToString();
+                    PreviewError = FormatError(failure.Error);
                     break;
             }
         }
@@ -1206,6 +2097,20 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
             IsPreviewRendering = false;
             await InvokeAsync(StateHasChanged);
         }
+    }
+
+    private string BuildCurrentPreviewPath()
+    {
+        var parentPath = ParentSlugPrefix.Trim('/');
+        var slug = PageSlug.Trim('/');
+        if (string.IsNullOrWhiteSpace(parentPath))
+        {
+            return string.IsNullOrWhiteSpace(slug) ? "/" : $"/{slug}";
+        }
+
+        return string.IsNullOrWhiteSpace(slug)
+            ? $"/{parentPath}"
+            : $"/{parentPath}/{slug}";
     }
 
     private async Task ResolvePreviewBaseUriAsync()
@@ -1338,7 +2243,10 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         }
     }
 
-    protected async Task CreateTranslationAsync()
+        /// <summary>
+    /// CreateTranslationAsync method.
+    /// </summary>
+protected async Task CreateTranslationAsync()
     {
         if (Id is null || IsCreatingTranslation)
             return;
@@ -1395,7 +2303,10 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         }
     }
 
-    protected async Task TranslateAllCulturesAsync()
+        /// <summary>
+    /// TranslateAllCulturesAsync method.
+    /// </summary>
+protected async Task TranslateAllCulturesAsync()
     {
         if (LoadedPage is null || Id is null || IsTranslatingAll)
             return;
@@ -1445,7 +2356,10 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         await TranslateCulturesAsync(targets, OverwriteExistingTranslations, translateAll: true);
     }
 
-    protected Task TranslateCultureAsync(CmsPageDetail variant)
+        /// <summary>
+    /// TranslateCultureAsync method.
+    /// </summary>
+protected Task TranslateCultureAsync(CmsPageDetail variant)
     {
         if (LoadedPage is null || Id is null)
             return Task.CompletedTask;
@@ -1542,16 +2456,25 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         }
     }
 
-    protected void OpenTranslation(long pageId)
+        /// <summary>
+    /// OpenTranslation method.
+    /// </summary>
+protected void OpenTranslation(long pageId)
         => NavManager.NavigateTo($"/manager/page/editor/{pageId}?tab=translations");
 
-    protected void OpenPublicTranslation(CmsPageDetail variant)
+        /// <summary>
+    /// OpenPublicTranslation method.
+    /// </summary>
+protected void OpenPublicTranslation(CmsPageDetail variant)
     {
         var baseUri = _previewBaseUri ?? NavManager.BaseUri.TrimEnd('/');
         NavManager.NavigateTo($"{baseUri.TrimEnd('/')}{variant.Path}");
     }
 
-    protected async Task DeleteTranslationAsync(CmsPageDetail variant)
+        /// <summary>
+    /// DeleteTranslationAsync method.
+    /// </summary>
+protected async Task DeleteTranslationAsync(CmsPageDetail variant)
     {
         if (LoadedPage is null)
             return;
@@ -1583,10 +2506,16 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
             ShowToast(L["Delete failed: {0}", failure.Error], "error");
     }
 
-    protected Task PublishAllTranslationsAsync()
+        /// <summary>
+    /// PublishAllTranslationsAsync method.
+    /// </summary>
+protected Task PublishAllTranslationsAsync()
         => SetAllTranslationsPublicationStateAsync(publish: true);
 
-    protected Task UnpublishAllTranslationsAsync()
+        /// <summary>
+    /// UnpublishAllTranslationsAsync method.
+    /// </summary>
+protected Task UnpublishAllTranslationsAsync()
         => SetAllTranslationsPublicationStateAsync(publish: false);
 
     private async Task SetAllTranslationsPublicationStateAsync(bool publish)
@@ -1653,7 +2582,10 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         TranslationSlug = string.Empty;
     }
 
-    protected string FormatCulture(string? culture)
+        /// <summary>
+    /// FormatCulture method.
+    /// </summary>
+protected string FormatCulture(string? culture)
     {
         var normalized = NormalizeCultureName(culture);
         try
@@ -1698,10 +2630,13 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         var appCss = new Uri(new Uri(baseUri), "_content/Aero.Cms.Shared/app.css");
         var managerCss = new Uri(new Uri(baseUri), "_content/Aero.Cms.Shared/aero-manager.css");
         var radzenCss = new Uri(new Uri(baseUri), "_content/Radzen.Blazor/css/standard-base.css");
+        var pagesCss = new Uri(new Uri(baseUri), "_content/Aero.Cms.Modules.Pages/css/pages.css");
+        var aeroCss = new Uri(new Uri(baseUri), "_content/Aero.Cms.UI/css/aero.generated.css");
+        var componentThemeName = Aero.Cms.Abstractions.Theming.BuiltInThemeDefaults.ComponentThemeName;
 
         return $$"""
             <!DOCTYPE html>
-            <html lang="en">
+            <html lang="en" data-theme="{{componentThemeName}}">
             <head>
                 <meta charset="utf-8">
                 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -1709,6 +2644,8 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
                 <link rel="stylesheet" href="{{appCss}}">
                 <link rel="stylesheet" href="{{managerCss}}">
                 <link rel="stylesheet" href="{{radzenCss}}">
+                <link rel="stylesheet" href="{{pagesCss}}">
+                <link rel="stylesheet" href="{{aeroCss}}">
                 <style>
                     html, body { margin: 0; min-height: 100%; background: #fff; }
                     body { font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -1716,7 +2653,7 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
                 </style>
             </head>
             <body>
-                <main class="aero-preview-document">
+                <main class="aero-preview-document aero-page-content">
                     {{content}}
                 </main>
             </body>
@@ -1732,49 +2669,59 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
 
     private async Task AutoSaveAsync()
     {
-        if (_pageState != PageState.Dirty) return;
+        if (!_pageTypeSelectionComplete || _pageState != PageState.Dirty || _routeDecisionPending) return;
+
+        await SynchronizeDraftSourceAsync();
 
         if (Id == 0 || Id is null)
         {
             // New page: only auto-create if there's actual content
-            if (Blocks.Count == 0 && string.IsNullOrWhiteSpace(PageTitle))
+            if (HtmlEditor.Content.Root.Children.Count == 0
+                && string.IsNullOrWhiteSpace(PageTitle)
+                && (!UsesSourceEditor || string.IsNullOrWhiteSpace(DraftSource)))
                 return;
 
-            await SavePage();  // creates the page via API, sets Id
+            await SavePageCore(showSuccessToast: false);
             return;
         }
 
-        // Existing page: upsert draft (not PageDocument — that's for manual save/publish)
-        try
-        {
-            var request = new PageDraftRequest(
-                PageTitle,
-                PageSlug,
-                Summary,
-                Blocks.ToList()
-            );
-            var result = await PagesClient.SaveDraftAsync(Id.Value, request);
-            if (result is Result<bool, AeroError>.Ok)
-                _pageState = PageState.Clean;
-        }
-        catch
-        {
-            // Auto-save failures are non-critical — will retry on next interval
-        }
+        await SavePageCore(showSuccessToast: false);
     }
 
-    private async Task SavePage()
+    private Task SavePage() => SavePageCore(showSuccessToast: true);
+
+    private async Task SavePageCore(bool showSuccessToast)
     {
         if (IsSaving) return;
+
+        await SynchronizeDraftSourceAsync();
+
+        if (!await EnsureSiteStyleProfileAsync())
+        {
+            return;
+        }
+
+        if (Id is { } persistedId && (!_isPersistedPageLoaded || _loadedPageId != persistedId))
+        {
+            await LoadPageAsync(persistedId);
+            if (!_isPersistedPageLoaded || _loadedPageId != persistedId)
+            {
+                ShowToast(L["The page is still loading. Please try again."], "info");
+                return;
+            }
+        }
+
+        // Normalize at the editor boundary so preview, preflight, and persistence
+        // all operate on the same URL segment.
+        PageSlug = TitleToSlug(
+            string.IsNullOrWhiteSpace(PageSlug) ? PageTitle : PageSlug.Trim().Trim('/'));
+
+        var routeDecision = await ResolvePreviousPathBehaviorAsync(showSuccessToast);
+        if (!routeDecision.Continue)
+            return;
+
         IsSaving = true;
         await InvokeAsync(StateHasChanged);
-
-        // Ensure slug has a value before saving — derive from title if empty
-        if (string.IsNullOrWhiteSpace(PageSlug))
-        {
-            PageSlug = TitleToSlug(PageTitle);
-            _slugState = SlugState.Locked;
-        }
 
         try
         {
@@ -1788,23 +2735,32 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
                     SeoDescription,
                     PublicationState,
                     ParentId,
-                    null, // LayoutRegions are mapped on backend from EditorBlocks
                     ShowInNavMenu,
                     ShowHeaderNavigation,
                     HideFooter,
                     ShowChatAgent,
-                    Blocks
+                    DraftContent: HtmlEditor.Content,
+                    PreviousPathBehavior: routeDecision.Behavior,
+                    DraftComposition: DraftComposition,
+                    RendererId: RendererId,
+                    DraftSource: UsesSourceEditor ? DraftSource : null,
+                    IncludeInSearch: IncludeInSearch,
+                    IncludeInPublicAi: IncludeInPublicAi,
+                    RouteTemplate: PageRouteTemplate
                 );
 
                 var result = await PagesClient.UpdateAsync(Id.Value, request);
                 if (result is Result<CmsPageDetail, AeroError>.Ok ok)
                 {
                     LoadedPage = ok.Value;
+                    HasUnpublishedChanges = ok.Value.HasUnpublishedChanges;
                     UpdateLastSaved();
                     _pageState = PageState.Clean;
-                    await PagesClient.DeleteDraftAsync(Id.Value);  // clean up draft
                     await LoadPageTranslationsAsync();
-                    ShowToast(L["Page saved successfully"], "success");
+                    if (showSuccessToast)
+                    {
+                        ShowToast(L["Page saved successfully"], "success");
+                    }
                 }
                 else if (result is Result<CmsPageDetail, AeroError>.Failure err)
                 {
@@ -1821,12 +2777,17 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
                     SeoDescription,
                     PublicationState,
                     ParentId,
-                    null,
                     ShowInNavMenu,
                     ShowHeaderNavigation,
                     HideFooter,
                     ShowChatAgent,
-                    Blocks
+                    DraftContent: HtmlEditor.Content,
+                    DraftComposition: DraftComposition,
+                    RendererId: RendererId,
+                    DraftSource: UsesSourceEditor ? DraftSource : null,
+                    IncludeInSearch: IncludeInSearch,
+                    IncludeInPublicAi: IncludeInPublicAi,
+                    RouteTemplate: PageRouteTemplate
                 );
 
                 var result = await PagesClient.CreateAsync(request);
@@ -1834,13 +2795,24 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
                 {
                     Id = createOk.Value.Id;
                     LoadedPage = createOk.Value;
-                    _slugState = SlugState.Locked;  // preserve generated slug going forward
+                    HasUnpublishedChanges = createOk.Value.HasUnpublishedChanges;
+                    _loadedPageId = Id;
+                    _isPersistedPageLoaded = true;
+                    // Keep following the title unless the author explicitly
+                    // edited the slug.
                     _pageState = PageState.Clean;
                     UpdateLastSaved();
                     await LoadPageTranslationsAsync();
-                    ShowToast(L["Page created successfully"], "success");
-                    // Update URL without refreshing
-                    // NavManager.NavigateTo($"/manager/page/editor/{Id}", false); 
+                    if (showSuccessToast)
+                    {
+                        ShowToast(L["Page created successfully"], "success");
+                    }
+
+                    // Replace the transient create URL with the persisted resource URL.
+                    // This keeps refresh/back behavior correct without reloading the WASM editor.
+                    NavManager.NavigateTo(
+                        $"/manager/page/editor/{Id}",
+                        new NavigationOptions { ReplaceHistoryEntry = true });
                 }
                 else if (result is Result<CmsPageDetail, AeroError>.Failure err)
                 {
@@ -1859,11 +2831,80 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         }
     }
 
-    protected async Task PublishPage()
+    private async Task<(bool Continue, PreviousPathBehavior? Behavior)> ResolvePreviousPathBehaviorAsync(
+        bool isManualSave)
     {
-        if (!Id.HasValue)
+        if (Id is not { } id
+            || LoadedPage is null
+            || (string.Equals(LoadedPage.Slug, PageSlug, StringComparison.Ordinal)
+                && LoadedPage.ParentId == ParentId))
+        {
+            _routeDecisionPending = false;
+            return (true, null);
+        }
+
+        var impactResult = await PagesClient.GetRouteChangeImpactAsync(
+            id,
+            new PageRouteChangeRequest(PageSlug, ParentId));
+        if (impactResult is Result<PageRouteChangeImpact, AeroError>.Failure failure)
+        {
+            ShowToast(L["Unable to check the URL change: {0}", failure.Error], "error");
+            return (false, null);
+        }
+
+        var impact = ((Result<PageRouteChangeImpact, AeroError>.Ok)impactResult).Value;
+        if (!impact.RequiresDecision)
+        {
+            _routeDecisionPending = false;
+            return (true, null);
+        }
+
+        _routeDecisionPending = true;
+        if (!isManualSave)
+            return (false, null);
+
+        var decision = await DialogService.OpenAsync<PageRouteChangeDialog>(
+            L["Change Page URL"],
+            new Dictionary<string, object?>
+            {
+                [nameof(PageRouteChangeDialog.Impact)] = impact
+            },
+            new DialogOptions
+            {
+                Width = "34rem",
+                Resizable = false,
+                Draggable = false,
+                CloseDialogOnOverlayClick = false
+            });
+
+        if (decision is not PreviousPathBehavior behavior)
+            return (false, null);
+
+        _routeDecisionPending = false;
+        return (true, behavior);
+    }
+
+        /// <summary>
+    /// PublishPage method.
+    /// </summary>
+protected async Task PublishPage()
+    {
+        if (Id is { } persistedId && (!_isPersistedPageLoaded || _loadedPageId != persistedId))
+        {
+            await LoadPageAsync(persistedId);
+            if (!_isPersistedPageLoaded || _loadedPageId != persistedId)
+            {
+                ShowToast(L["The page is still loading. Please try again."], "info");
+                return;
+            }
+        }
+
+        if (!Id.HasValue || _pageState == PageState.Dirty)
         {
             await SavePage();
+
+            if (_pageState != PageState.Clean)
+                return;
         }
 
         if (Id.HasValue)
@@ -1872,8 +2913,8 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
             if (result is Result<CmsPageDetail, AeroError>.Ok ok)
             {
                 PublicationState = ok.Value.PublicationState;
+                HasUnpublishedChanges = ok.Value.HasUnpublishedChanges;
                 _pageState = PageState.Clean;
-                await PagesClient.DeleteDraftAsync(Id.Value);  // clean up draft
                 ShowToast(L["Page published!"], "success");
             }
             else
@@ -1883,7 +2924,10 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         }
     }
 
-    protected async Task UnpublishPage()
+        /// <summary>
+    /// UnpublishPage method.
+    /// </summary>
+protected async Task UnpublishPage()
     {
         if (Id.HasValue)
         {
@@ -1891,6 +2935,7 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
             if (result is Result<CmsPageDetail, AeroError>.Ok ok)
             {
                 PublicationState = ok.Value.PublicationState;
+                HasUnpublishedChanges = ok.Value.HasUnpublishedChanges;
                 _pageState = PageState.Clean;
                 ShowToast(L["Page unpublished"], "success");
             }
@@ -1901,7 +2946,10 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         }
     }
 
-    protected void UpdateLastSaved()
+        /// <summary>
+    /// UpdateLastSaved method.
+    /// </summary>
+protected void UpdateLastSaved()
         => LastSaved = DateTime.Now.ToString("HH:mm");
 
     // ──────────────────────────────────────────────────────────
@@ -1913,6 +2961,7 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
     {
         PageTitle = title;
         MarkDirty();
+        _routeDecisionPending = false;
         if (_slugState == SlugState.Auto)
             PageSlug = TitleToSlug(title);
     }
@@ -1922,7 +2971,38 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
     {
         PageSlug = slug;
         MarkDirty();
+        _routeDecisionPending = false;
         _slugState = SlugState.Locked;
+    }
+
+    protected void OnRouteTemplateChanged(ChangeEventArgs args)
+    {
+        PageRouteTemplate = args.Value?.ToString() ?? string.Empty;
+        MarkDirty();
+    }
+
+    /// <summary>Returns the slug to automatic title synchronization.</summary>
+    protected void UseTitleForSlug()
+    {
+        _slugState = SlugState.Auto;
+        PageSlug = TitleToSlug(PageTitle);
+        _routeDecisionPending = false;
+        MarkDirty();
+    }
+
+    /// <summary>Normalizes a manually entered slug after editing.</summary>
+    protected void NormalizePageSlug()
+    {
+        PageSlug = TitleToSlug(PageSlug.Trim().Trim('/'));
+        _routeDecisionPending = false;
+        MarkDirty();
+    }
+
+    /// <summary>Marks a parent change as a route-affecting edit.</summary>
+    protected void MarkRouteDirty()
+    {
+        _routeDecisionPending = false;
+        MarkDirty();
     }
 
     /// <summary>Converts a human-readable title to a URL-friendly slug.</summary>
@@ -1949,7 +3029,10 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
     // Toast  (mirrors showToast / removeToast)
     // ──────────────────────────────────────────────────────────
 
-    protected void ShowToast(string message, string type = "info")
+        /// <summary>
+    /// ShowToast method.
+    /// </summary>
+protected void ShowToast(string message, string type = "info")
     {
         var toast = new ToastMessage { Message = message, Type = type };
         Toasts.Add(toast);
@@ -1962,7 +3045,10 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
         }));
     }
 
-    protected void RemoveToast(string id)
+        /// <summary>
+    /// RemoveToast method.
+    /// </summary>
+protected void RemoveToast(string id)
         => Toasts.RemoveAll(t => t.Id == id);
 
     private string TabBtnClass(string tab) =>
@@ -1979,60 +3065,4 @@ public partial class PageEditor : ComponentBase, IDisposable, IBlockEditorCallba
             : string.Equals(tab, "translations", StringComparison.OrdinalIgnoreCase)
                 ? "translations"
                 : "editor";
-
-    // ──────────────────────────────────────────────────────────
-    // IBlockEditorCallbacks explicit implementation
-    // These forward to protected methods and properties used by
-    // BlockEditorPreviewHost via the cascading IBlockEditorCallbacks.
-    // ──────────────────────────────────────────────────────────
-
-    bool IBlockEditorCallbacks.PreviewMode => PreviewMode;
-    Dictionary<string, string> IBlockEditorCallbacks.DynamicTemplatePreviewHtml => DynamicTemplatePreviewHtml;
-
-    void IBlockEditorCallbacks.SelectBlock(string editorId) => SelectBlock(editorId);
-    void IBlockEditorCallbacks.BlockChanged(EditorBlock block)
-    {
-        MarkDirty();
-        QueuePreviewRefresh();
-    }
-
-    void IBlockEditorCallbacks.OpenBlockEditor(EditorBlock block) => OpenBlockEditor(block);
-
-    void IBlockEditorCallbacks.OpenMediaSelector(EditorBlock block, bool multiSelect, string field)
-        => OpenMediaSelector(block, multiSelect, field);
-    void IBlockEditorCallbacks.OpenAudioSelector(EditorBlock block) => OpenAudioSelector(block);
-    void IBlockEditorCallbacks.RemoveImage(EditorBlock block) => RemoveImage(block);
-    void IBlockEditorCallbacks.RemoveVideo(EditorBlock block) => RemoveVideo(block);
-    void IBlockEditorCallbacks.LoadVideo(EditorBlock block) => LoadVideo(block);
-    Task IBlockEditorCallbacks.RefreshDynamicTemplatePreviewAsync(EditorBlock block)
-        => RefreshDynamicTemplatePreviewAsync(block);
-    void IBlockEditorCallbacks.LoadNestedVideo(NestedBlock nb) => LoadNestedVideo(nb);
-    void IBlockEditorCallbacks.OpenMediaSelectorForNested(EditorBlock parent, int colIndex, NestedBlock nb)
-        => OpenMediaSelectorForNested(parent, colIndex, nb);
-    List<ReferenceItem> IBlockEditorCallbacks.GetReferenceItems(string type) => GetReferenceItems(type);
-
-    string IBlockEditorCallbacks.RenderDynamicTemplateIfCached(EditorBlock block)
-    {
-        return DynamicTemplatePreviewHtml.TryGetValue(block.EditorId, out var html)
-            ? html
-            : string.Empty;
-    }
-
-    /// <summary>Toggle sidebar panels (from empty-state click).</summary>
-    protected void ToggleSidebarPanels() => RightSidebarCollapsed = false;
-
-    // ──────────────────────────────────────────────────────────
-    // Version History  (event sourcing — mt_events timeline)
-    // ──────────────────────────────────────────────────────────
-
-    private PageVersionHistory? _historyPanel;
-
-    private async Task ShowHistoryAsync()
-    {
-        if (_historyPanel is not null && Id.HasValue)
-        {
-            await _historyPanel.OpenAsync();
-        }
-    }
 }
-

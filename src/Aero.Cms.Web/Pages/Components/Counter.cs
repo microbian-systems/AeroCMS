@@ -2,11 +2,20 @@ using Hydro;
 
 namespace Aero.Cms.Web.Pages.Components;
 
+/// <summary>
+/// Demonstrates a stateful Hydro counter component.
+/// </summary>
 public partial class Counter : HydroComponent
 {
-    public int Count { get; set; }
+    /// <summary>
+    /// Gets or sets the component's current count.
+    /// </summary>
+public int Count { get; set; }
 
-    public void Add()
+    /// <summary>
+    /// Increments <see cref="Count"/> by one.
+    /// </summary>
+public void Add()
     {
         Count++;
     }

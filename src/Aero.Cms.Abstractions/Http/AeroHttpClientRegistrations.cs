@@ -1,13 +1,21 @@
 using Aero.Cms.Abstractions.Http.Clients;
+using Aero.Cms.Abstractions.Ai.Assistant;
 using Aero.Core.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Http.Resilience;
 
 namespace Aero.Cms.Abstractions.Http;
 
+/// <summary>
+/// Represents a class for AeroHttpClientExtensions.
+/// </summary>
 public static class AeroHttpClientExtensions
 {
-    public static IServiceCollection AddAeroHttpClients(
+        /// <summary>
+    /// AddAeroHttpClients method.
+    /// </summary>
+public static IServiceCollection AddAeroHttpClients(
         this IServiceCollection services, Uri? baseAddress = null)
     {
         services.TryAddSingleton<ISiteContext, NoopSiteContext>();
@@ -50,6 +58,7 @@ public static class AeroHttpClientExtensions
                     options.TotalRequestTimeout.Timeout = TimeSpan.FromMinutes(5);
                     // Circuit breaker sampling must be ≥ 2× attempt timeout.
                     options.CircuitBreaker.SamplingDuration = TimeSpan.FromSeconds(120);
+                    options.Retry.DisableForUnsafeHttpMethods();
                 });
         });
 
@@ -68,16 +77,18 @@ public static class AeroHttpClientExtensions
         services.AddHttpClient<ITagsHttpClient, TagsHttpClient>();
         services.AddHttpClient<IThemesHttpClient, ThemesHttpClient>();
         services.AddHttpClient<IUsersHttpClient, UsersHttpClient>();
-        services.AddHttpClient<IBlocksHttpClient, BlocksHttpClient>();
         services.AddHttpClient<IPublishHttpClient, PublishHttpClient>();
         services.AddHttpClient<IPreviewHttpClient, PreviewHttpClient>();
         services.AddHttpClient<IDocsHttpClient, DocsHttpClient>();
         services.AddHttpClient<IAuthClient, AuthClient>();
         services.AddHttpClient<IContentTypesHttpClient, ContentTypesHttpClient>();
         services.AddHttpClient<IContentItemsHttpClient, ContentItemsHttpClient>();
+        services.AddHttpClient<IContentViewsHttpClient, ContentViewsHttpClient>();
         services.AddHttpClient<ISitesHttpClient, SitesHttpClient>();
         services.AddHttpClient<IAliasHttpClient, AliasesHttpClient>();
         services.AddHttpClient<IAiHttpClient, AiHttpClient>();
+        services.AddHttpClient<IMcpAssistantHttpClient, McpAssistantHttpClient>();
+        services.AddHttpClient<IExternalIdentityAdminClient, ExternalIdentityAdminClient>();
 
         // Register WASM-safe Contracts interface — resolves via cast to shared implementation
         services.AddScoped<Aero.Cms.Contracts.Abstractions.ISitesHttpClient>(sp =>

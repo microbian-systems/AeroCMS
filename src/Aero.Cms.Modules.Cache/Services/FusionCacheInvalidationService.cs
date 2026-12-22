@@ -5,6 +5,14 @@ using ZiggyCreatures.Caching.Fusion;
 
 namespace Aero.Cms.Modules.Cache.Services;
 
+/// <summary>
+/// Evicts selected FusionCache keys/tags and ASP.NET output-cache tags for CMS change events.
+/// </summary>
+/// <remarks>
+/// Eviction calls are awaited in order and exceptions, including cancellation, propagate to the caller; the service
+/// does not retry or swallow them. It has no transaction with content persistence or event delivery. FusionCache's
+/// distributed cache and backplane behavior are configured elsewhere and are not a coherence guarantee made here.
+/// </remarks>
 public sealed class FusionCacheInvalidationService(
     IFusionCache cache,
     IOutputCacheStore outputCacheStore,
@@ -31,7 +39,15 @@ public sealed class FusionCacheInvalidationService(
         new("docs-index")
     ];
 
-    public async Task InvalidateContentAsync(ContentUpdatedEvent @event, CancellationToken cancellationToken = default)
+        /// <summary>
+    /// Removes direct FusionCache keys for a content ID and current/prior slugs, then applies known content-type tags.
+    /// </summary>
+    /// <remarks>
+    /// Direct keys are removed for every content type. Only <c>page</c>, <c>blog</c>, and <c>docs</c> receive coarse
+    /// FusionCache and output-cache tag eviction. For those types, matching per-page slug tags and the output-cache
+    /// page-ID tag are also evicted; unknown types return after direct-key eviction.
+    /// </remarks>
+public async Task InvalidateContentAsync(ContentUpdatedEvent @event, CancellationToken cancellationToken = default)
     {
         // ── Slug-based cache key eviction (always) ──────────────────────
         // Works for any content type even if not in CacheTags
@@ -81,7 +97,10 @@ public sealed class FusionCacheInvalidationService(
             tags.FusionCacheTag);
     }
 
-    public async Task InvalidateNavigationAsync(NavigationMenuChangedEvent @event, CancellationToken cancellationToken = default)
+        /// <summary>
+    /// Evicts the page, blog, and docs coarse tags from both cache layers.
+    /// </summary>
+public async Task InvalidateNavigationAsync(NavigationMenuChangedEvent @event, CancellationToken cancellationToken = default)
     {
         foreach (var tags in NavigationAffectedTags)
         {
@@ -96,7 +115,10 @@ public sealed class FusionCacheInvalidationService(
             @event.ChangeKind);
     }
 
-    public async Task InvalidateFooterAsync(FooterChangedEvent @event, CancellationToken cancellationToken = default)
+        /// <summary>
+    /// Evicts the page, blog, and docs coarse tags from both cache layers.
+    /// </summary>
+public async Task InvalidateFooterAsync(FooterChangedEvent @event, CancellationToken cancellationToken = default)
     {
         foreach (var tags in FooterAffectedTags)
         {
@@ -109,6 +131,40 @@ public sealed class FusionCacheInvalidationService(
             @event.SiteId,
             @event.FooterId,
             @event.ChangeKind);
+    }
+
+        /// <summary>
+    /// Invalidates rendered page responses for the site whose design tokens changed.
+    /// Page-document FusionCache entries contain semantic content rather than compiled
+    /// CSS, so only the site-scoped output-cache tag needs eviction.
+    /// </summary>
+public async Task InvalidateSiteStyleProfileAsync(
+    SiteStyleProfileChangedEvent @event,
+    CancellationToken cancellationToken = default)
+    {
+        var tag = $"site-pages-{@event.SiteId}";
+        await outputCacheStore.EvictByTagAsync(tag, cancellationToken);
+
+        logger.LogDebug(
+            "Invalidated rendered pages for site {SiteId} after style profile revision {Revision}",
+            @event.SiteId,
+            @event.Revision);
+    }
+
+        /// <summary>Invalidates rendered page responses for the site whose theme selection changed.</summary>
+public async Task InvalidateSiteThemeAsync(
+    SiteThemeChangedEvent @event,
+    CancellationToken cancellationToken = default)
+    {
+        var tag = $"site-pages-{@event.SiteId}";
+        await outputCacheStore.EvictByTagAsync(tag, cancellationToken);
+
+        logger.LogDebug(
+            "Invalidated rendered pages for site {SiteId} after theme {ThemeId}@{ThemeVersion} revision {Revision}",
+            @event.SiteId,
+            @event.ThemeId,
+            @event.ThemeVersion,
+            @event.Revision);
     }
 
     private async Task RemoveSlugKeyAsync(string contentType, long siteId, string? slug, CancellationToken cancellationToken)
@@ -139,6 +195,7 @@ public sealed class FusionCacheInvalidationService(
 
     private sealed record CacheTagSet(string OutputCacheTag)
     {
+        /// <summary>Gets the FusionCache tag, which intentionally matches the output-cache tag.</summary>
         public string FusionCacheTag => OutputCacheTag;
     }
 }

@@ -1,6 +1,3 @@
-using Aero.Cms.Abstractions.Blocks;
-using Aero.Cms.Abstractions.Blocks.Common;
-using Aero.Cms.Abstractions.Blocks.Layout;
 using Aero.Cms.Abstractions.Enums;
 using Aero.Cms.Abstractions.Services;
 using Aero.Cms.Modules.Posts;
@@ -9,9 +6,12 @@ using Aero.Cms.Modules.Pages;
 using Aero.Cms.Modules.Sites;
 using Aero.Cms.Modules.Tenant;
 using Aero.Cms.Core.Entities;
+using Aero.Cms.Core.Infrastructure;
+using Aero.Cms.Html;
 using Aero.Core;
+using Aero.Core.Railway;
 using Aero.Modular;
-using Marten;
+using AeroDB.Sable;
 using Aero.Cms.Core.Models;
 using Aero.Cms.Modules.Media;
 using Aero.Cms.Modules.Modules.Services;
@@ -24,14 +24,23 @@ using Aero.Cms.Modules.Setup.Bootstrap;
 using Microsoft.AspNetCore.Hosting;
 using Serilog;
 using System.Globalization;
+using Aero.Cms.Abstractions.Authentication;
 
 namespace Aero.Cms.Modules.Setup;
 
+/// <summary>
+/// Contains the infrastructure selections and initial content needed to seed a new installation.
+/// </summary>
+/// <remarks>
+/// Passwords, connection strings, database credentials, and Infisical credentials are
+/// sensitive workflow inputs. They must not be logged or stored in the durable setup-state document.
+/// </remarks>
 public sealed record SeedDatabaseRequest(
     string DatabaseMode,
     string CacheMode,
     string SecretProvider,
-    string AuthenticationMode,
+    string RequestedManagerAuthenticationProvider,
+    string RequestedMemberAuthenticationProvider,
     string? ConnectionString,
     string? CacheConnectionString,
     string? InfisicalMachineId,
@@ -44,24 +53,80 @@ public sealed record SeedDatabaseRequest(
     string BlogName,
     string Hostname,
     string DefaultCulture,
-    IReadOnlyList<string> SupportedCultures);
+    IReadOnlyList<string> SupportedCultures)
+{
+    /// <summary>Gets the installation-wide SurrealDB namespace.</summary>
+    public string DatabaseNamespace { get; init; } = Aero.AppServer.AeroAppServerConstants.SableNamespace;
 
+    /// <summary>Gets the installation-wide SurrealDB database name.</summary>
+    public string DatabaseName { get; init; } = Aero.AppServer.AeroAppServerConstants.SableDatabase;
+
+    /// <summary>Gets whether the configured server accepts unauthenticated connections.</summary>
+    public bool DatabaseUnauthenticated { get; init; }
+
+    /// <summary>Gets the configured SurrealDB server username.</summary>
+    public string? DatabaseUsername { get; init; }
+
+    /// <summary>Gets the configured SurrealDB server password.</summary>
+    public string? DatabasePassword { get; init; }
+}
+
+/// <summary>
+/// Describes installation artifacts created by a setup completion attempt.
+/// </summary>
 public sealed class SeedDatabaseResult
 {
-    public bool Succeeded => Errors.Count == 0;
-    public bool AlreadyComplete { get; init; }
-    public bool CreatedAdmin { get; init; }
-    public bool CreatedRoles { get; init; }
-    public bool CreatedTenant { get; init; }
-    public bool CreatedSite { get; init; }
-    public long? TenantId { get; init; }
-    public long? SiteId { get; init; }
-    public List<string> Errors { get; } = [];
+    /// <summary>
+    /// Gets whether the result contains no reported errors.
+    /// </summary>
+public bool Succeeded => Errors.Count == 0;
+    /// <summary>
+    /// Gets whether the database already contained a completed setup marker.
+    /// </summary>
+public bool AlreadyComplete { get; init; }
+    /// <summary>
+    /// Gets whether this attempt created the initial administrator account.
+    /// </summary>
+public bool CreatedAdmin { get; init; }
+    /// <summary>
+    /// Gets whether this attempt created any CMS role or administrator role assignment.
+    /// </summary>
+public bool CreatedRoles { get; init; }
+    /// <summary>
+    /// Gets whether the result reports a successfully provisioned tenant.
+    /// </summary>
+public bool CreatedTenant { get; init; }
+    /// <summary>
+    /// Gets whether the result reports a successfully provisioned site.
+    /// </summary>
+public bool CreatedSite { get; init; }
+    /// <summary>
+    /// Gets the provisioned or reused tenant identifier.
+    /// </summary>
+public long? TenantId { get; init; }
+    /// <summary>
+    /// Gets the provisioned or reused site identifier.
+    /// </summary>
+public long? SiteId { get; init; }
+    /// <summary>
+    /// Gets failure messages returned by expected setup operations.
+    /// </summary>
+public List<string> Errors { get; } = [];
 
-    public static SeedDatabaseResult Failure(params string[] errors)
+    /// <summary>
+    /// Creates a failed result from zero or more error messages.
+    /// </summary>
+    /// <param name="errors">The messages to include after blank values are removed.</param>
+    /// <returns>A result containing the supplied non-blank errors.</returns>
+public static SeedDatabaseResult Failure(params string[] errors)
         => Failure(errors.AsEnumerable());
 
-    public static SeedDatabaseResult Failure(IEnumerable<string> errors)
+    /// <summary>
+    /// Creates a failed result from an error sequence.
+    /// </summary>
+    /// <param name="errors">The messages to include after blank values are removed.</param>
+    /// <returns>A result containing the supplied non-blank errors.</returns>
+public static SeedDatabaseResult Failure(IEnumerable<string> errors)
     {
         var result = new SeedDatabaseResult();
         result.Errors.AddRange(errors.Where(error => !string.IsNullOrWhiteSpace(error)));
@@ -69,9 +134,22 @@ public sealed class SeedDatabaseResult
     }
 }
 
+/// <summary>
+/// Completes durable initialization of a newly configured AeroCMS installation.
+/// </summary>
 public interface ISeedDatabaseService
 {
-    Task<SeedDatabaseResult> CompleteAsync(SeedDatabaseRequest request, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Provisions identity, tenant, site, starter content, module state, and completion markers.
+    /// </summary>
+    /// <param name="request">The infrastructure and initial-content selections.</param>
+    /// <param name="cancellationToken">Cancels database, identity, media, module, or file operations.</param>
+    /// <returns>
+    /// A result describing created artifacts or expected failures. Infrastructure exceptions
+    /// outside the starter-content stage may propagate.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="request"/> is <see langword="null"/>.</exception>
+Task<SeedDatabaseResult> CompleteAsync(SeedDatabaseRequest request, CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -79,11 +157,24 @@ public interface ISeedDatabaseService
 /// </summary>
 public interface ISetupCompletionService : ISeedDatabaseService { }
 
+// todo - each module should have its own seeding service via SRP and Verticle Slices 
+
+/// <summary>
+/// Coordinates initial installation seeding across Identity, AeroDB, content modules, and bootstrap persistence.
+/// </summary>
+/// <remarks>
+/// The durable setup-state document is authoritative for idempotency. If it is already
+/// complete, this service repairs the file-based completion flags and skips all seeding.
+/// The workflow spans multiple stores and is not transactional as a whole: Identity,
+/// tenant/site, content, module, and settings changes may commit at different points.
+/// Required starter-page and starter-post failures prevent the setup completion marker from being written.
+/// </remarks>
 public sealed class SeedDatabaseService(
     IDocumentSession session,
     IWebHostEnvironment env,
     ISetupIdentityBootstrapper identityBootstrapper,
     IPageContentService pageContentService,
+    IPagePublishingWorkflowService pagePublishingWorkflowService,
     IPostContentService blogPostContentService,
     IMediaService mediaService,
     ICommerceSeedService commerceSeedService,
@@ -91,16 +182,32 @@ public sealed class SeedDatabaseService(
     IBootstrapCompletionWriter bootstrapCompletionWriter,
     ITenantService tenantService,
     ISiteService siteService,
-    IApiKeyService apiKeyService,
     IReadOnlyList<ModuleDescriptor> moduleDescriptors) : ISeedDatabaseService, ISetupCompletionService
 {
-    public async Task<SeedDatabaseResult> CompleteAsync(SeedDatabaseRequest request, CancellationToken ct = default)
+    /// <inheritdoc />
+public async Task<SeedDatabaseResult> CompleteAsync(SeedDatabaseRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+
+        if (!AuthenticationProviderSelections.Manager.IsCanonical(request.RequestedManagerAuthenticationProvider)
+            || !AuthenticationProviderSelections.Manager.IsAvailable(request.RequestedManagerAuthenticationProvider))
+        {
+            return SeedDatabaseResult.Failure("The selected CMS manager authentication provider is not available.");
+        }
+
+        if (!AuthenticationProviderSelections.Member.IsCanonical(request.RequestedMemberAuthenticationProvider)
+            || !AuthenticationProviderSelections.Member.IsAvailable(request.RequestedMemberAuthenticationProvider))
+        {
+            return SeedDatabaseResult.Failure("The selected storefront member authentication provider is not available.");
+        }
 
         var existingState = await session.LoadAsync<SetupStateDocument>(SetupStateDocument.FixedId, ct);
         if (existingState?.IsComplete == true)
         {
+            // The database is authoritative. If the prior process committed the
+            // setup transaction but stopped before updating appsettings, repair
+            // the bootstrap flags on the next run.
+            await bootstrapCompletionWriter.MarkCompleteAsync(ct);
             return new SeedDatabaseResult
             {
                 AlreadyComplete = true
@@ -118,10 +225,6 @@ public sealed class SeedDatabaseService(
         {
             return SeedDatabaseResult.Failure(identityResult.Errors.Select(error => error.Description));
         }
-
-        // Create default admin API key
-        // TODO: Remove this pre-defined key later once stable
-        var apiKey = await apiKeyService.CreateKeyAsync(identityResult.AdminUser!.Id, request.AdminEmail, cancellationToken: ct);
 
         // Create tenant and site for multi-tenant foundation
         var (tenantResult, siteResult) = await CreateTenantAndSiteAsync(request, ct);
@@ -147,7 +250,17 @@ public sealed class SeedDatabaseService(
 
         try
         {
-            await SeedStarterContentAsync(request, site.Id, cultureSettings.DefaultCulture, cultureSettings.SupportedCultures, ct);
+            var starterContentResult = await SeedStarterContentAsync(
+                request,
+                site.Id,
+                cultureSettings.DefaultCulture,
+                cultureSettings.SupportedCultures,
+                ct);
+            if (starterContentResult is Result<bool, AeroError>.Failure starterContentFailure)
+            {
+                session.ClearChanges();
+                return SeedDatabaseResult.Failure(GetErrorMessages(starterContentFailure.Error));
+            }
         }
         catch (Exception ex)
         {
@@ -155,6 +268,33 @@ public sealed class SeedDatabaseService(
         }
 
         var completedAtUtc = existingState?.CompletedAtUtc ?? DateTimeOffset.UtcNow;
+        if (request.RequestedMemberAuthenticationProvider == AuthenticationProviderSelections.Member.Local)
+        {
+            var localAuthorities = await session.Query<ExternalMemberLocalAuthority>()
+                .Where(authority => authority.TenantId == tenant.Id)
+                .ToListAsync(ct);
+            var activeRemoteBindings = await session.Query<ExternalOrganizationBinding>()
+                .Where(binding => binding.TenantId == tenant.Id && binding.IsActive)
+                .ToListAsync(ct);
+            if (localAuthorities.Count > 1 || activeRemoteBindings.Count != 0)
+                return SeedDatabaseResult.Failure("The storefront member authority conflicts with existing configuration.");
+
+            var now = DateTimeOffset.UtcNow;
+            var localAuthority = localAuthorities.SingleOrDefault() ?? new ExternalMemberLocalAuthority
+            {
+                Id = Snowflake.NewId(),
+                TenantId = tenant.Id,
+                CreatedOn = now,
+                CreatedBy = "setup"
+            };
+            if (!localAuthority.IsActive)
+            {
+                localAuthority.IsActive = true;
+                localAuthority.ModifiedOn = now;
+                localAuthority.ModifiedBy = "setup";
+            }
+            session.Store(localAuthority);
+        }
         session.Store(new SetupStateDocument
         {
             Id = SetupStateDocument.FixedId,
@@ -163,7 +303,10 @@ public sealed class SeedDatabaseService(
             DatabaseMode = request.DatabaseMode,
             CacheMode = request.CacheMode,
             SecretProvider = request.SecretProvider,
+            RequestedManagerAuthenticationProvider = request.RequestedManagerAuthenticationProvider,
+            RequestedMemberAuthenticationProvider = request.RequestedMemberAuthenticationProvider,
             AdminEmail = request.AdminEmail,
+            RecoveryAdministratorUserId = identityResult.AdminUser.Id,
             SiteName = request.SiteName,
             HomepageTitle = request.HomepageTitle,
             BlogName = request.BlogName,
@@ -173,7 +316,20 @@ public sealed class SeedDatabaseService(
             DefaultCulture = cultureSettings.DefaultCulture,
             SupportedCultures = cultureSettings.SupportedCultures
         });
-        await session.SaveChangesAsync(ct);
+        try
+        {
+            await session.SaveChangesAsync(ct);
+        }
+        catch (ConcurrencyException)
+        {
+            session.ClearChanges();
+            return SeedDatabaseResult.Failure("The storefront member authority changed concurrently; restart setup.");
+        }
+        catch (Exception exception) when (IsUniqueConflict(exception))
+        {
+            session.ClearChanges();
+            return SeedDatabaseResult.Failure("The storefront member authority conflicts with existing configuration.");
+        }
 
         // Discover and save all available modules
         await SaveModuleStateAsync(ct);
@@ -190,10 +346,51 @@ public sealed class SeedDatabaseService(
         };
     }
 
+    private static bool IsUniqueConflict(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            var message = current.Message;
+            if ((message.Contains("unique", StringComparison.OrdinalIgnoreCase) &&
+                 (message.Contains("index", StringComparison.OrdinalIgnoreCase) ||
+                  message.Contains("constraint", StringComparison.OrdinalIgnoreCase))) ||
+                (message.Contains("Database index `uidx_", StringComparison.OrdinalIgnoreCase) &&
+                 message.Contains("already contains", StringComparison.OrdinalIgnoreCase)))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Reuses a matching tenant/site pair or creates both and assigns the requested primary host.
+    /// </summary>
+    /// <remarks>Creation is sequential and a site or host failure does not roll back an already-created tenant.</remarks>
     private async Task<(Result<TenantModel, AeroError> Tenant, Result<SitesModel, AeroError> Site)> CreateTenantAndSiteAsync(
         SeedDatabaseRequest request, 
         CancellationToken cancellationToken)
     {
+        var existing = await FindExistingTenantAndSiteAsync(request, cancellationToken);
+        if (existing is { Tenant: not null, Site: not null })
+        {
+            var hostResult = await siteService.AddHostAsync(
+                existing.Site.Id,
+                request.Hostname,
+                isPrimary: true,
+                cancellationToken);
+
+            if (hostResult.IsFailure)
+            {
+                return (
+                    new Result<TenantModel, AeroError>.Ok(existing.Tenant),
+                    new Result<SitesModel, AeroError>.Failure(
+                        AeroError.CreateError(GetHostFailureMessage(hostResult))));
+            }
+
+            return (
+                new Result<TenantModel, AeroError>.Ok(existing.Tenant),
+                new Result<SitesModel, AeroError>.Ok(existing.Site));
+        }
+
         // Create tenant with SiteName as the tenant name
         var tenant = new TenantModel
         {
@@ -237,13 +434,90 @@ public sealed class SeedDatabaseService(
         {
             // Create a SiteHost entry for the primary host/domain
             var siteId = siteResult is Result<SitesModel, AeroError>.Ok ok ? ok.Value.Id : site.Id;
-            await siteService.AddHostAsync(siteId, request.Hostname!, isPrimary: true, cancellationToken);
+            var hostResult = await siteService.AddHostAsync(
+                siteId,
+                request.Hostname!,
+                isPrimary: true,
+                cancellationToken);
+
+            if (hostResult.IsFailure)
+            {
+                return (
+                    tenantResult,
+                    new Result<SitesModel, AeroError>.Failure(
+                        AeroError.CreateError(GetHostFailureMessage(hostResult))));
+            }
         }
         
         return (tenantResult, siteResult);
     }
 
-    private async Task SeedStarterContentAsync(
+    /// <summary>
+    /// Finds an existing site through its normalized host, then falls back to tenant and site names.
+    /// </summary>
+    private async Task<(TenantModel? Tenant, SitesModel? Site)> FindExistingTenantAndSiteAsync(
+        SeedDatabaseRequest request,
+        CancellationToken cancellationToken)
+    {
+        var normalizedHost = HostNormalizer.Normalize(request.Hostname);
+
+        var existingHost = await session.Query<SiteHost>()
+            .Where(siteHost => siteHost.Host == normalizedHost)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (existingHost is not null)
+        {
+            var existingSite = await session.LoadAsync<SitesModel>(existingHost.SiteId, cancellationToken);
+            if (existingSite is not null)
+            {
+                var existingTenant = await session.LoadAsync<TenantModel>(existingSite.TenantId, cancellationToken);
+                if (existingTenant is not null)
+                {
+                    return (existingTenant, existingSite);
+                }
+            }
+        }
+
+        var tenant = await session.Query<TenantModel>()
+            .Where(candidate =>
+                candidate.Hostname == normalizedHost &&
+                candidate.Name == request.SiteName)
+            .OrderBy(candidate => candidate.CreatedOn)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (tenant is null)
+        {
+            return (null, null);
+        }
+
+        var site = await session.Query<SitesModel>()
+            .Where(candidate =>
+                candidate.TenantId == tenant.Id &&
+                candidate.Name == request.SiteName)
+            .OrderBy(candidate => candidate.CreatedOn)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        return (tenant, site);
+    }
+
+    /// <summary>
+    /// Extracts a user-facing site-host failure message from a railway result.
+    /// </summary>
+    private static string GetHostFailureMessage(Result<SiteHost, AeroError> hostResult)
+        => hostResult is Result<SiteHost, AeroError>.Failure failure
+            ? failure.Error is AeroError.Error error
+                ? error.msg
+                : "Failed to create site host"
+            : "Failed to create site host";
+
+    /// <summary>
+    /// Seeds initial pages, navigation, footer, media, posts, error aliases, products, and global settings.
+    /// </summary>
+    /// <remarks>
+    /// Spanish (Mexico) variants are added only when <c>es-MX</c> is supported but is not
+    /// the default culture. Several collaborators persist independently during this method.
+    /// </remarks>
+    private async Task<Result<bool, AeroError>> SeedStarterContentAsync(
         SeedDatabaseRequest request,
         long siteId,
         string defaultCulture,
@@ -251,13 +525,61 @@ public sealed class SeedDatabaseService(
         CancellationToken cancellationToken)
     {
         // Build pages first to get their IDs for navigation items
-        var (homepage, homepageBlocks) = BuildHomepage(request);
-        var (blogListing, blogListingBlocks) = BuildBlogListingPage(request);
-        var (aboutPage, aboutBlocks) = BuildAboutPage();
-        var (contactPage, contactBlocks) = BuildContactPage();
-        var (privacyPage, privacyBlocks) = BuildPrivacyPage();
-        var (termsPage, termsBlocks) = BuildTermsPage();
-        var (cookiesPage, cookiesBlocks) = BuildCookiesPage();
+        var homepage = BuildHomepage(request);
+        homepage.DraftContent = LivingStandardSeedPageFactory.Create(
+            Normalize(request.HomepageTitle),
+            homepage.Summary!,
+            [
+                ("Performance First", "Built on .NET 10 with a document-oriented content model designed for fast, predictable publishing."),
+                ("Editor Friendly", "Compose semantic HTML sections, layouts, text, media, lists, and calls to action without framework lock-in.")
+            ],
+            backgroundImageUrl: "/media/data-center.png");
+        var blogListing = BuildBlogListingPage(request);
+        blogListing.DraftContent = LivingStandardSeedPageFactory.Create(
+            blogListing.Title,
+            blogListing.Summary!,
+            [("Latest Articles", "Ten example posts are already published so the site is useful immediately.")]);
+        var aboutPage = BuildAboutPage();
+        aboutPage.DraftContent = LivingStandardSeedPageFactory.Create(
+            aboutPage.Title,
+            aboutPage.Summary!,
+            [
+                ("Our Mission", "We build tools that help teams publish clear, accessible content without unnecessary technical friction."),
+                ("Our Values", "Integrity, innovation, and inclusivity guide how we design and ship Aero CMS.")
+            ]);
+        var contactPage = BuildContactPage();
+        contactPage.DraftContent = LivingStandardSeedPageFactory.Create(
+            contactPage.Title,
+            contactPage.Summary!,
+            [
+                ("Get In Touch", "Our team typically responds within one business day."),
+                ("Visit Us", "123 Main Street, Suite 100, Anytown, USA")
+            ],
+            callToAction: ("Send Us a Message", "mailto:hello@example.com"));
+        var privacyPage = BuildPrivacyPage();
+        privacyPage.DraftContent = LivingStandardSeedPageFactory.Create(
+            privacyPage.Title,
+            privacyPage.Summary!,
+            [
+                ("Information We Collect", "We collect only the information needed to provide and improve the site."),
+                ("Your Rights", "You may request access, correction, or deletion of your personal information.")
+            ]);
+        var termsPage = BuildTermsPage();
+        termsPage.DraftContent = LivingStandardSeedPageFactory.Create(
+            termsPage.Title,
+            termsPage.Summary!,
+            [
+                ("Use of the Site", "Use this site only for lawful purposes and do not interfere with its operation."),
+                ("Intellectual Property", "Site content remains the property of Aero CMS or its respective licensors.")
+            ]);
+        var cookiesPage = BuildCookiesPage();
+        cookiesPage.DraftContent = LivingStandardSeedPageFactory.Create(
+            cookiesPage.Title,
+            cookiesPage.Summary!,
+            [
+                ("What Are Cookies?", "Cookies are small files that help sites remember preferences and improve performance."),
+                ("Managing Cookies", "You can control or remove cookies through your browser settings.")
+            ]);
         var docs = BuildStarterDocsContent();
         var rootDoc = docs.First(d => d.Slug == "docs");
 
@@ -268,61 +590,58 @@ public sealed class SeedDatabaseService(
         StampPageCulture(privacyPage, defaultCulture);
         StampPageCulture(termsPage, defaultCulture);
         StampPageCulture(cookiesPage, defaultCulture);
-        // Create main navigation menu
-        var mainNav = new NavigationBlock
+        PageDocument[] defaultPages =
+        [
+            homepage,
+            blogListing,
+            aboutPage,
+            contactPage,
+            privacyPage,
+            termsPage,
+            cookiesPage
+        ];
+        foreach (var page in defaultPages)
         {
-            Id = Snowflake.NewId(),
-            Name = "Main Navigation",
-            Items =
-            {
-                { 0, new NavigationBlock.NavigationBlockItem { Id = Snowflake.NewId(), Label = "Home", Url = "/", PageId = homepage.Id, Order = 0, AltText = "Home Page" } },
-                { 1, new NavigationBlock.NavigationBlockItem { Id = Snowflake.NewId(), Label = "About", Url = "/about", PageId = aboutPage.Id, Order = 1, AltText = "About Us" } },
-                { 2, new NavigationBlock.NavigationBlockItem { Id = Snowflake.NewId(), Label = "Contact", Url = "/contact", PageId = contactPage.Id, Order = 2, AltText = "Contact Us" } },
-                { 3, new NavigationBlock.NavigationBlockItem { Id = Snowflake.NewId(), Label = "Blog", Url = "/blog", PageId = blogListing.Id, Order = 3, AltText = "Blog and Field Notes" } },
-                { 4, new NavigationBlock.NavigationBlockItem { Id = Snowflake.NewId(), Label = "Docs", Url = "/docs", PageId = rootDoc.Id, Order = 4, AltText = "Documentation" } }
-            }
-        };
-        session.Store(mainNav);
+            page.SiteId = siteId;
+        }
+        await ReconcilePageIdentitiesAsync(defaultPages, siteId, cancellationToken);
 
-        // Store pages and their blocks
-        homepage.SiteId = siteId;
-        foreach (var block in homepageBlocks) session.Store(block);
-        var homeR = await pageContentService.SaveAsync(homepage, cancellationToken);
-        if (homeR.IsFailure) Log.Warning("Failed to seed homepage: {Error}", ErrMsg(homeR));
+        // Store Living Standard pages.
+        var homeR = await SavePublishedPageAsync(homepage, siteId, cancellationToken);
+        if (homeR is Result<PageDocument, AeroError>.Failure homeFailure)
+            return StarterContentFailure("homepage", homeFailure.Error);
 
-        blogListing.SiteId = siteId;
-        foreach (var block in blogListingBlocks) session.Store(block);
-        var blogR = await pageContentService.SaveAsync(blogListing, cancellationToken);
-        if (blogR.IsFailure) Log.Warning("Failed to seed blog listing page: {Error}", ErrMsg(blogR));
+        var blogR = await SavePublishedPageAsync(blogListing, siteId, cancellationToken);
+        if (blogR is Result<PageDocument, AeroError>.Failure blogFailure)
+            return StarterContentFailure("blog listing page", blogFailure.Error);
 
-        aboutPage.SiteId = siteId;
-        foreach (var block in aboutBlocks) session.Store(block);
-        var aboutR = await pageContentService.SaveAsync(aboutPage, cancellationToken);
-        if (aboutR.IsFailure) Log.Warning("Failed to seed about page: {Error}", ErrMsg(aboutR));
+        var aboutR = await SavePublishedPageAsync(aboutPage, siteId, cancellationToken);
+        if (aboutR is Result<PageDocument, AeroError>.Failure aboutFailure)
+            return StarterContentFailure("about page", aboutFailure.Error);
 
-        contactPage.SiteId = siteId;
-        foreach (var block in contactBlocks) session.Store(block);
-        var contactR = await pageContentService.SaveAsync(contactPage, cancellationToken);
-        if (contactR.IsFailure) Log.Warning("Failed to seed contact page: {Error}", ErrMsg(contactR));
+        var contactR = await SavePublishedPageAsync(contactPage, siteId, cancellationToken);
+        if (contactR is Result<PageDocument, AeroError>.Failure contactFailure)
+            return StarterContentFailure("contact page", contactFailure.Error);
 
-        privacyPage.SiteId = siteId;
-        foreach (var block in privacyBlocks) session.Store(block);
-        var privacyR = await pageContentService.SaveAsync(privacyPage, cancellationToken);
-        if (privacyR.IsFailure) Log.Warning("Failed to seed privacy page: {Error}", ErrMsg(privacyR));
+        var privacyR = await SavePublishedPageAsync(privacyPage, siteId, cancellationToken);
+        if (privacyR is Result<PageDocument, AeroError>.Failure privacyFailure)
+            return StarterContentFailure("privacy page", privacyFailure.Error);
 
-        termsPage.SiteId = siteId;
-        foreach (var block in termsBlocks) session.Store(block);
-        var termsR = await pageContentService.SaveAsync(termsPage, cancellationToken);
-        if (termsR.IsFailure) Log.Warning("Failed to seed terms page: {Error}", ErrMsg(termsR));
+        var termsR = await SavePublishedPageAsync(termsPage, siteId, cancellationToken);
+        if (termsR is Result<PageDocument, AeroError>.Failure termsFailure)
+            return StarterContentFailure("terms page", termsFailure.Error);
 
-        cookiesPage.SiteId = siteId;
-        foreach (var block in cookiesBlocks) session.Store(block);
-        var cookiesR = await pageContentService.SaveAsync(cookiesPage, cancellationToken);
-        if (cookiesR.IsFailure) Log.Warning("Failed to seed cookies page: {Error}", ErrMsg(cookiesR));
+        var cookiesR = await SavePublishedPageAsync(cookiesPage, siteId, cancellationToken);
+        if (cookiesR is Result<PageDocument, AeroError>.Failure cookiesFailure)
+            return StarterContentFailure("cookies page", cookiesFailure.Error);
         
         foreach (var doc in docs)
         {
             doc.SiteId = siteId;
+        }
+        await ReconcileDocsPageIdentitiesAsync(docs, siteId, cancellationToken);
+        foreach (var doc in docs)
+        {
             session.Store(doc);
         }
 
@@ -331,7 +650,7 @@ public sealed class SeedDatabaseService(
 
         if (ShouldSeedSpanishMexico(defaultCulture, supportedCultures))
         {
-            await SeedSpanishMexicoStarterContentAsync(
+            var spanishResult = await SeedSpanishMexicoStarterContentAsync(
                 request,
                 siteId,
                 homepage.Id,
@@ -341,6 +660,8 @@ public sealed class SeedDatabaseService(
                 navMenuTranslationGroupId,
                 footerTranslationGroupId,
                 cancellationToken);
+            if (spanishResult is Result<bool, AeroError>.Failure spanishFailure)
+                return spanishFailure;
         }
 
         // Seed starter media assets from wwwroot/media
@@ -349,40 +670,68 @@ public sealed class SeedDatabaseService(
         // Build starter blog content (posts and tags)
         var (posts, tags) = BuildStarterBlogContent(request);
 
+        var tagIdMap = await ReconcileTagIdentitiesAsync(tags, siteId, cancellationToken);
+        foreach (var post in posts)
+        {
+            post.TagIds = post.TagIds
+                .Select(tagId => tagIdMap.TryGetValue(tagId, out var existingId) ? existingId : tagId)
+                .ToList();
+        }
+
         // Store tags first
         foreach (var tag in tags)
         {
-            tag.SiteId = siteId;
             session.Store(tag);
         }
 
         if (ShouldSeedSpanishMexico(defaultCulture, supportedCultures))
         {
-            foreach (var translation in BuildSpanishMexicoTagTranslations(tags))
+            var translations = BuildSpanishMexicoTagTranslations(tags);
+            await ReconcileTagTranslationIdentitiesAsync(translations, cancellationToken);
+            foreach (var translation in translations)
             {
                 session.Store(translation);
             }
         }
 
-        // Save blog posts (blocks are stored inline in Content)
+        // Relationship validation in PostContentService queries persisted taxonomy.
+        // Commit the complete staged tag/translation set once before saving posts.
+        await session.SaveChangesAsync(cancellationToken);
+
         foreach (var post in posts)
         {
             post.SiteId = siteId;
             post.Culture = defaultCulture;
+        }
+        await ReconcilePostIdentitiesAsync(posts, siteId, cancellationToken);
+
+        // Save blog posts (blocks are stored inline in Content)
+        foreach (var post in posts)
+        {
             post.TranslationGroupId ??= post.Id;
-            await blogPostContentService.SaveAsync(post, cancellationToken);
+            var postResult = await blogPostContentService.SaveAsync(post, siteId, cancellationToken);
+            if (postResult is Result<PostDocument, AeroError>.Failure postFailure)
+                return StarterContentFailure($"blog post '{post.Title}'", postFailure.Error);
         }
 
         // Seed /oops 404 page with alias
-        await SeedOopsPageAsync(siteId, defaultCulture, cancellationToken);
+        var oopsResult = await SeedOopsPageAsync(siteId, defaultCulture, cancellationToken);
+        if (oopsResult is Result<PageDocument, AeroError>.Failure oopsFailure)
+            return StarterContentFailure("/oops page", oopsFailure.Error);
 
         // Seed commerce products
         await commerceSeedService.SeedAsync(siteId, cancellationToken);
 
         // Seed default global settings
         SeedDefaultSettings(defaultCulture);
+
+        return Prelude.Ok<bool, AeroError>(true);
     }
 
+    /// <summary>
+    /// Reuses or event-sources the default navigation menu and ensures it is selected for the site.
+    /// </summary>
+    /// <returns>The menu translation-group identifier used by localized variants.</returns>
     private async Task<long> SeedDefaultNavMenuAsync(
         long siteId,
         string culture,
@@ -406,9 +755,9 @@ public sealed class SeedDatabaseService(
             {
                 var changed = new SiteDefaultNavMenuChanged(siteId, existingMenu.Id, UserId: null, DateTimeOffset.UtcNow);
                 if (settings is null)
-                    session.Events.StartStream(NavMenuStreams.SiteSettings(siteId), changed);
+                    session.Events.StartStream(NavMenuStreams.SiteSettings(siteId), new object[] { changed });
                 else
-                    session.Events.Append(NavMenuStreams.SiteSettings(siteId), changed);
+                    session.Events.Append(NavMenuStreams.SiteSettings(siteId), new object[] { changed });
             }
 
             return existingMenu.TranslationGroupId ?? existingMenu.Id;
@@ -428,22 +777,29 @@ public sealed class SeedDatabaseService(
 
         session.Events.StartStream(
             NavMenuStreams.Menu(navMenuId),
-            new NavMenuCreated(siteId, navMenuName, navMenuKey, UserId: null, now, Culture: culture, TranslationGroupId: navMenuId),
-            new NavMenuDraftSaved(siteId, navMenuName, navMenuKey, snapshot, UserId: null, now, "Seeded starter navigation"),
-            new NavMenuPublished(siteId, snapshot, UserId: null, now, "Seeded starter navigation"));
+            new object[]
+            {
+                new NavMenuCreated(siteId, navMenuName, navMenuKey, UserId: null, now, Culture: culture, TranslationGroupId: navMenuId),
+                new NavMenuDraftSaved(siteId, navMenuName, navMenuKey, snapshot, UserId: null, now, "Seeded starter navigation"),
+                new NavMenuPublished(siteId, snapshot, UserId: null, now, "Seeded starter navigation")
+            });
 
         if (settings?.DefaultNavMenuId is null)
         {
             var defaultChanged = new SiteDefaultNavMenuChanged(siteId, navMenuId, UserId: null, now);
             if (settings is null)
-                session.Events.StartStream(NavMenuStreams.SiteSettings(siteId), defaultChanged);
+                session.Events.StartStream(NavMenuStreams.SiteSettings(siteId), new object[] { defaultChanged });
             else
-                session.Events.Append(NavMenuStreams.SiteSettings(siteId), defaultChanged);
+                session.Events.Append(NavMenuStreams.SiteSettings(siteId), new object[] { defaultChanged });
         }
 
         return navMenuId;
     }
 
+    /// <summary>
+    /// Reuses or event-sources the default footer and ensures it is selected for the site.
+    /// </summary>
+    /// <returns>The footer translation-group identifier used by localized variants.</returns>
     private async Task<long> SeedDefaultFooterAsync(
         long siteId,
         string culture,
@@ -466,9 +822,9 @@ public sealed class SeedDatabaseService(
             {
                 var changed = new SiteDefaultFooterChanged(siteId, existingFooter.Id, UserId: null, DateTimeOffset.UtcNow);
                 if (settings is null)
-                    session.Events.StartStream(FooterStreams.SiteSettings(siteId), changed);
+                    session.Events.StartStream(FooterStreams.SiteSettings(siteId), new object[] { changed });
                 else
-                    session.Events.Append(FooterStreams.SiteSettings(siteId), changed);
+                    session.Events.Append(FooterStreams.SiteSettings(siteId), new object[] { changed });
             }
 
             return existingFooter.TranslationGroupId ?? existingFooter.Id;
@@ -535,23 +891,29 @@ public sealed class SeedDatabaseService(
 
         session.Events.StartStream(
             FooterStreams.Footer(footerId),
-            new FooterCreated(siteId, footerName, footerKey, "Default seeded site footer", UserId: null, now, Culture: culture, TranslationGroupId: footerId),
-            new FooterDraftSaved(siteId, footerName, footerKey, "Default seeded site footer", snapshot, UserId: null, now, "Seeded starter footer"),
-            new FooterPublished(siteId, snapshot, UserId: null, now, "Seeded starter footer"));
+            new object[]
+            {
+                new FooterCreated(siteId, footerName, footerKey, "Default seeded site footer", UserId: null, now, Culture: culture, TranslationGroupId: footerId),
+                new FooterDraftSaved(siteId, footerName, footerKey, "Default seeded site footer", snapshot, UserId: null, now, "Seeded starter footer"),
+                new FooterPublished(siteId, snapshot, UserId: null, now, "Seeded starter footer")
+            });
 
         if (settings?.DefaultFooterId is null)
         {
             var defaultChanged = new SiteDefaultFooterChanged(siteId, footerId, UserId: null, now);
             if (settings is null)
-                session.Events.StartStream(FooterStreams.SiteSettings(siteId), defaultChanged);
+                session.Events.StartStream(FooterStreams.SiteSettings(siteId), new object[] { defaultChanged });
             else
-                session.Events.Append(FooterStreams.SiteSettings(siteId), defaultChanged);
+                session.Events.Append(FooterStreams.SiteSettings(siteId), new object[] { defaultChanged });
         }
 
         return footerId;
     }
 
-    private async Task SeedSpanishMexicoStarterContentAsync(
+    /// <summary>
+    /// Seeds the supported Spanish (Mexico) page, navigation, and footer variants.
+    /// </summary>
+    private async Task<Result<bool, AeroError>> SeedSpanishMexicoStarterContentAsync(
         SeedDatabaseRequest request,
         long siteId,
         long homepageTranslationGroupId,
@@ -562,30 +924,54 @@ public sealed class SeedDatabaseService(
         long footerTranslationGroupId,
         CancellationToken cancellationToken)
     {
-        var (homepage, homepageBlocks) = BuildSpanishHomepage(request, homepageTranslationGroupId);
-        var (blogListing, blogListingBlocks) = BuildSpanishBlogListingPage(request, blogTranslationGroupId);
-        var (aboutPage, aboutBlocks) = BuildSpanishAboutPage(aboutTranslationGroupId);
-        var (contactPage, contactBlocks) = BuildSpanishContactPage(contactTranslationGroupId);
+        var homepage = BuildSpanishHomepage(request, homepageTranslationGroupId);
+        homepage.DraftContent = LivingStandardSeedPageFactory.Create(
+            homepage.Title,
+            homepage.Summary!,
+            [
+                ("Bienvenidos", "Crea sitios claros y atractivos con un CMS moderno y rapido."),
+                ("Contenido Flexible", "Organiza y publica paginas semanticas con un flujo sencillo para todo el equipo.")
+            ],
+            backgroundImageUrl: "/media/data-center.png");
+        var blogListing = BuildSpanishBlogListingPage(request, blogTranslationGroupId);
+        blogListing.DraftContent = LivingStandardSeedPageFactory.Create(
+            blogListing.Title,
+            blogListing.Summary!,
+            [("Articulos Recientes", "Notas, novedades y articulos publicados por el equipo.")]);
+        var aboutPage = BuildSpanishAboutPage(aboutTranslationGroupId);
+        aboutPage.DraftContent = LivingStandardSeedPageFactory.Create(
+            aboutPage.Title,
+            aboutPage.Summary!,
+            [("Nuestra Mision", "Creamos herramientas que ayudan a los equipos a publicar con claridad y confianza.")]);
+        var contactPage = BuildSpanishContactPage(contactTranslationGroupId);
+        contactPage.DraftContent = LivingStandardSeedPageFactory.Create(
+            contactPage.Title,
+            contactPage.Summary!,
+            [("Comunicate", "Envianos un mensaje y te responderemos a la brevedad.")],
+            callToAction: ("Enviar un mensaje", "mailto:hello@example.com"));
 
-        homepage.SiteId = siteId;
-        foreach (var block in homepageBlocks) session.Store(block);
-        var homeR = await pageContentService.SaveAsync(homepage, cancellationToken);
-        if (homeR.IsFailure) Log.Warning("Failed to seed es-MX homepage: {Error}", ErrMsg(homeR));
+        PageDocument[] spanishPages = [homepage, blogListing, aboutPage, contactPage];
+        foreach (var page in spanishPages)
+        {
+            page.SiteId = siteId;
+        }
+        await ReconcilePageIdentitiesAsync(spanishPages, siteId, cancellationToken);
 
-        blogListing.SiteId = siteId;
-        foreach (var block in blogListingBlocks) session.Store(block);
-        var blogR = await pageContentService.SaveAsync(blogListing, cancellationToken);
-        if (blogR.IsFailure) Log.Warning("Failed to seed es-MX blog listing page: {Error}", ErrMsg(blogR));
+        var homeR = await SavePublishedPageAsync(homepage, siteId, cancellationToken);
+        if (homeR is Result<PageDocument, AeroError>.Failure homeFailure)
+            return StarterContentFailure("es-MX homepage", homeFailure.Error);
 
-        aboutPage.SiteId = siteId;
-        foreach (var block in aboutBlocks) session.Store(block);
-        var aboutR = await pageContentService.SaveAsync(aboutPage, cancellationToken);
-        if (aboutR.IsFailure) Log.Warning("Failed to seed es-MX about page: {Error}", ErrMsg(aboutR));
+        var blogR = await SavePublishedPageAsync(blogListing, siteId, cancellationToken);
+        if (blogR is Result<PageDocument, AeroError>.Failure blogFailure)
+            return StarterContentFailure("es-MX blog listing page", blogFailure.Error);
 
-        contactPage.SiteId = siteId;
-        foreach (var block in contactBlocks) session.Store(block);
-        var contactR = await pageContentService.SaveAsync(contactPage, cancellationToken);
-        if (contactR.IsFailure) Log.Warning("Failed to seed es-MX contact page: {Error}", ErrMsg(contactR));
+        var aboutR = await SavePublishedPageAsync(aboutPage, siteId, cancellationToken);
+        if (aboutR is Result<PageDocument, AeroError>.Failure aboutFailure)
+            return StarterContentFailure("es-MX about page", aboutFailure.Error);
+
+        var contactR = await SavePublishedPageAsync(contactPage, siteId, cancellationToken);
+        if (contactR is Result<PageDocument, AeroError>.Failure contactFailure)
+            return StarterContentFailure("es-MX contact page", contactFailure.Error);
 
         await SeedSpanishMexicoNavMenuAsync(
             siteId,
@@ -603,8 +989,13 @@ public sealed class SeedDatabaseService(
             blogListing.Id,
             footerTranslationGroupId,
             cancellationToken);
+
+        return Prelude.Ok<bool, AeroError>(true);
     }
 
+    /// <summary>
+    /// Creates the Spanish (Mexico) navigation stream unless that site, culture, and key already exist.
+    /// </summary>
     private async Task SeedSpanishMexicoNavMenuAsync(
         long siteId,
         long homepageId,
@@ -639,11 +1030,17 @@ public sealed class SeedDatabaseService(
 
         session.Events.StartStream(
             NavMenuStreams.Menu(navMenuId),
-            new NavMenuCreated(siteId, navMenuName, navMenuKey, UserId: null, now, Culture: culture, TranslationGroupId: TranslationGroupId),
-            new NavMenuDraftSaved(siteId, navMenuName, navMenuKey, snapshot, UserId: null, now, "Seeded es-MX starter navigation"),
-            new NavMenuPublished(siteId, snapshot, UserId: null, now, "Seeded es-MX starter navigation"));
+            new object[]
+            {
+                new NavMenuCreated(siteId, navMenuName, navMenuKey, UserId: null, now, Culture: culture, TranslationGroupId: TranslationGroupId),
+                new NavMenuDraftSaved(siteId, navMenuName, navMenuKey, snapshot, UserId: null, now, "Seeded es-MX starter navigation"),
+                new NavMenuPublished(siteId, snapshot, UserId: null, now, "Seeded es-MX starter navigation")
+            });
     }
 
+    /// <summary>
+    /// Creates the Spanish (Mexico) footer stream unless that site, culture, and key already exist.
+    /// </summary>
     private async Task SeedSpanishMexicoFooterAsync(
         long siteId,
         long aboutPageId,
@@ -714,11 +1111,17 @@ public sealed class SeedDatabaseService(
 
         session.Events.StartStream(
             FooterStreams.Footer(footerId),
-            new FooterCreated(siteId, footerName, footerKey, "Pie del sitio inicial en es-MX", UserId: null, now, Culture: culture, TranslationGroupId: TranslationGroupId),
-            new FooterDraftSaved(siteId, footerName, footerKey, "Pie del sitio inicial en es-MX", snapshot, UserId: null, now, "Seeded es-MX starter footer"),
-            new FooterPublished(siteId, snapshot, UserId: null, now, "Seeded es-MX starter footer"));
+            new object[]
+            {
+                new FooterCreated(siteId, footerName, footerKey, "Pie del sitio inicial en es-MX", UserId: null, now, Culture: culture, TranslationGroupId: TranslationGroupId),
+                new FooterDraftSaved(siteId, footerName, footerKey, "Pie del sitio inicial en es-MX", snapshot, UserId: null, now, "Seeded es-MX starter footer"),
+                new FooterPublished(siteId, snapshot, UserId: null, now, "Seeded es-MX starter footer")
+            });
     }
 
+    /// <summary>
+    /// Places ordered navigation components into a single responsive full-width row.
+    /// </summary>
     private static NavMenuSnapshot BuildSeedNavMenuSnapshot(IReadOnlyList<INavMenuComponent> components)
         => new()
         {
@@ -758,6 +1161,9 @@ public sealed class SeedDatabaseService(
             ]
         };
 
+    /// <summary>
+    /// Distributes ordered footer components across responsive columns.
+    /// </summary>
     private static List<FooterCanvasRow> BuildSeedFooterRows(IReadOnlyList<IFooterComponent> components)
     {
         var orderedComponents = components.OrderBy(component => component.Order).ToList();
@@ -800,6 +1206,9 @@ public sealed class SeedDatabaseService(
         ];
     }
 
+    /// <summary>
+    /// Stages the initial security, general, SEO, and API settings in the current session.
+    /// </summary>
     private void SeedDefaultSettings(string defaultCulture)
     {
         var defaults = new List<Setting>
@@ -833,24 +1242,14 @@ public sealed class SeedDatabaseService(
         }
     }
 
-    private async Task SeedOopsPageAsync(long siteId, string defaultCulture, CancellationToken ct)
+    /// <summary>
+    /// Publishes the fallback page and stores aliases for 404, 500, and the retired setup route.
+    /// </summary>
+    private async Task<Result<PageDocument, AeroError>> SeedOopsPageAsync(
+        long siteId,
+        string defaultCulture,
+        CancellationToken ct)
     {
-        var heroBlock = new BoringHeroBlock
-        {
-            Id = Snowflake.NewId(),
-            Title = "Page Not Found",
-            Summary = "The page you're looking for doesn't exist or has been moved.",
-            FullWidth = true,
-            Order = 0
-        };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = "<p class='text-lg leading-relaxed text-slate-700 mb-8'>We couldn't find the page you were looking for. It might have been moved, renamed, or deleted.</p>" +
-                      "<p class='text-lg leading-relaxed text-slate-700'>Head back to the homepage or use the navigation to find what you need.</p>",
-            Order = 1
-        };
-
         var oopsPage = new PageDocument
         {
             Id = Snowflake.NewId(),
@@ -862,33 +1261,12 @@ public sealed class SeedDatabaseService(
             Title = "Page Not Found",
             Summary = "The page you're looking for doesn't exist or has been moved.",
             SeoTitle = "Page Not Found",
-            Blocks = new List<EditorBlock>
-            {
-                new() { Type = "boring_hero", MainText = "Page Not Found", SubText = "The page you're looking for doesn't exist or has been moved.", FullWidth = true },
-                new() { Type = "content", Content = bodyBlock.Content }
-            },
-            LayoutRegions =
-            [
-                new LayoutRegion
-                {
-                    Name = "MainContent",
-                    Order = 0,
-                    Columns =
-                    [
-                        new LayoutColumn
-                        {
-                            Width = 12,
-                            Order = 0,
-                            Blocks =
-                            [
-                                new BlockPlacement { BlockId = heroBlock.Id, BlockType = heroBlock.BlockType, Order = 0 },
-                                new BlockPlacement { BlockId = bodyBlock.Id, BlockType = bodyBlock.BlockType, Order = 1 }
-                            ]
-                        }
-                    ]
-                }
-            ],
-            PublicationState = ContentPublicationState.Published,
+            DraftContent = LivingStandardSeedPageFactory.Create(
+                "Page Not Found",
+                "The page you're looking for doesn't exist or has been moved.",
+                [("Let's get you back on track", "Check the address or return to the homepage and continue browsing.")],
+                callToAction: ("Return Home", "/")),
+            PublicationState = ContentPublicationState.Draft,
             Culture = defaultCulture,
             CreatedBy = "seed",
             ModifiedBy = "seed"
@@ -897,57 +1275,82 @@ public sealed class SeedDatabaseService(
         // Stamp siteId on the oopsPage before storing
         oopsPage.SiteId = siteId;
         oopsPage.TranslationGroupId = oopsPage.Id;
-
-        // Store blocks first, then save page (matches BuildHomepage pattern)
-        session.Store(heroBlock);
-        session.Store(bodyBlock);
+        await ReconcilePageIdentitiesAsync([oopsPage], siteId, ct);
 
         // Use SaveAsync for proper slug reservation
-        await pageContentService.SaveAsync(oopsPage, ct);
+        var pageResult = await SavePublishedPageAsync(oopsPage, siteId, ct);
+        if (pageResult is Result<PageDocument, AeroError>.Failure pageFailure)
+            return pageFailure;
 
-        // Create alias /404 → /oops
-        var alias404 = new AliasDocument
+        AliasDocument[] aliases =
+        [
+            new()
+            {
+                Id = Snowflake.NewId(),
+                SiteId = siteId,
+                Culture = defaultCulture,
+                OldPath = "/404",
+                NormalizedOldPath = AliasDocument.NormalizePath("/404"),
+                NewPath = "/oops",
+                Notes = "Auto-seeded 404 redirect"
+            },
+            new()
+            {
+                Id = Snowflake.NewId(),
+                SiteId = siteId,
+                Culture = defaultCulture,
+                OldPath = "/500",
+                NormalizedOldPath = AliasDocument.NormalizePath("/500"),
+                NewPath = "/oops",
+                Notes = "Auto-seeded 500 redirect"
+            },
+            new()
+            {
+                Id = Snowflake.NewId(),
+                SiteId = siteId,
+                Culture = defaultCulture,
+                OldPath = "/setup",
+                NormalizedOldPath = AliasDocument.NormalizePath("/setup"),
+                NewPath = "/",
+                Notes = "Auto-seeded setup redirect"
+            }
+        ];
+        await ReconcileAliasIdentitiesAsync(aliases, siteId, defaultCulture, ct);
+        foreach (var alias in aliases)
         {
-            Id = Snowflake.NewId(),
-            SiteId = siteId,
-            OldPath = "/404",
-            NewPath = "/oops",
-            Notes = "Auto-seeded 404 redirect"
-        };
-        session.Store(alias404);
-
-        // Create alias /500 → /oops
-        var alias500 = new AliasDocument
-        {
-            Id = Snowflake.NewId(),
-            SiteId = siteId,
-            OldPath = "/500",
-            NewPath = "/oops",
-            Notes = "Auto-seeded 500 redirect"
-        };
-        session.Store(alias500);
-
-        // Create alias /setup → /
-        var aliasSetup = new AliasDocument
-        {
-            Id = Snowflake.NewId(),
-            SiteId = siteId,
-            OldPath = "/setup",
-            NewPath = "/",
-            Notes = "Auto-seeded setup redirect"
-        };
-        session.Store(aliasSetup);
+            session.Store(alias);
+        }
 
         await session.SaveChangesAsync(ct);
         Log.Information("Seeded /oops error page with /404 → /oops, /500 → /oops, /setup → / aliases");
+        return pageResult;
     }
 
+
+    /// <summary>
+    /// Stages top-level web-root media and delegates hydrated-image import to the media service.
+    /// </summary>
+    /// <remarks>A missing media directory and hydrated-image failures are logged and do not fail setup.</remarks>
     private async Task SeedStarterMediaAsync(CancellationToken ct)
     {
-        var mediaDir = Path.Combine(env.WebRootPath, "media");
-        if (!Directory.Exists(mediaDir))
+        string mediaDir;
+        try
         {
-            Log.Warning("Media directory not found at {Path}. Skipping media seed.", mediaDir);
+            mediaDir = StarterMediaStager.ResolveHostMediaRoot(env);
+            if (!await StarterMediaStager.StageAsync(env, ct))
+            {
+                Log.Warning(
+                    "Aero CMS starter media was not available from {StaticAssetPath}. Skipping media seed.",
+                    StarterMediaStager.SourceSubpath);
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Warning(
+                ex,
+                "Failed to stage Aero CMS starter media below content root {Path}. Skipping media seed.",
+                env.ContentRootPath);
             return;
         }
 
@@ -962,7 +1365,7 @@ public sealed class SeedDatabaseService(
             [".ico"] = "image/x-icon"
         };
 
-        // Seed top-level media files in wwwroot/media/
+        // Seed the starter files now staged into the host-owned media root.
         foreach (var filePath in Directory.EnumerateFiles(mediaDir))
         {
             var fileName = Path.GetFileName(filePath);
@@ -1005,759 +1408,294 @@ public sealed class SeedDatabaseService(
             Directory.GetFiles(mediaDir).Length);
     }
 
+    /// <summary>
+    /// Initializes persisted state for every descriptor supplied to the setup service.
+    /// </summary>
     private async Task SaveModuleStateAsync(CancellationToken cancellationToken)
     {
         await moduleInitializationService.InitializeModulesAsync(moduleDescriptors, cancellationToken);
     }
 
-    private static (PageDocument Page, List<BlockBase> Blocks) BuildHomepage(SeedDatabaseRequest request)
+    /// <summary>
+    /// Builds the default-culture home-page metadata before HTML content is attached.
+    /// </summary>
+    private static PageDocument BuildHomepage(SeedDatabaseRequest request)
     {
         var homepageSummary = $"A high-performance, block-based content platform built for scale. Experience the next generation of web management with {Normalize(request.SiteName)}.";
-        var heroBlock = new BoringHeroBlock
+
+        return new PageDocument
         {
             Id = Snowflake.NewId(),
+            Kind = PageKind.Homepage,
+            Slug = "/",
+            Path = "/",
+            Depth = 0,
+            Order = 0,
             Title = Normalize(request.HomepageTitle),
             Summary = homepageSummary,
-            BackgroundImageUrl = "/media/data-center.png",
-            FullWidth = true,
-            Order = 0
+            SeoTitle = $"{Normalize(request.HomepageTitle)} | {Normalize(request.SiteName)}",
+            SeoDescription = $"Welcome to {Normalize(request.SiteName)}. A modern CMS built on .NET 10, AeroDB, and Microsoft Orleans.",
+            PublicationState = ContentPublicationState.Published
         };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = @"
-                <div class='max-w-4xl mx-auto'>
-                    <p class='text-xl leading-relaxed text-slate-700 mb-10'>
-                        <strong>Aero CMS</strong> is a high-performance content platform designed for the next generation of web experience. 
-                        Engineered with a relentless focus on efficiency, our ultimate goal is full <strong>Native AOT</strong> compatibility—delivering 
-                        blindingly fast startup times and a minimal memory footprint.
-                    </p>
-
-                    <div class='grid grid-cols-1 md:grid-cols-2 gap-12 mb-16'>
-                        <div class='space-y-4'>
-                            <h3 class='text-lg font-bold text-slate-900 flex items-center gap-2'>
-                                <span class='h-1 w-6 bg-indigo-600 rounded-full'></span>
-                                The Power Core
-                            </h3>
-                            <p class='text-slate-600 leading-relaxed font-medium'>
-                                Built on <strong>.NET 10</strong>, <strong>Marten</strong>, and <strong>PostgreSQL</strong>, we provide a sophisticated 
-                                document-database experience with the reliability of a relational backend. <strong>Wolverine</strong> and 
-                                <strong>LavinMQ</strong> handle our high-performance messaging, while <strong>S3 compatible storage</strong> 
-                                ensures your assets are served globally at scale.
-                            </p>
-                        </div>
-                        <div class='space-y-4'>
-                            <h3 class='text-lg font-bold text-slate-900 flex items-center gap-2'>
-                                <span class='h-1 w-6 bg-violet-600 rounded-full'></span>
-                                Modern Frontend
-                            </h3>
-                            <p class='text-slate-600 leading-relaxed font-medium'>
-                                We embrace the hypermedia revolution with <strong>HTMX</strong> and <strong>Alpine.js</strong>, supplemented by 
-                                <strong>Lit</strong> and <strong>Preact</strong> for standard-based components. The entire ecosystem is 
-                                <strong>.NET Aspire</strong> compatible and managed via powerful <strong>.NET MAUI</strong> clients.
-                            </p>
-                        </div>
-                    </div>
-
-                    <div class='mt-24 relative left-1/2 right-1/2 -ml-[50vw] -mr-[50vw] w-screen bg-white py-16 border-y border-slate-100'>
-                        <div class='max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center'>
-                            <h2 class='text-2xl font-black text-slate-900 uppercase tracking-widest mb-12'>Tech we use:</h2>
-                            <div class='flex flex-wrap gap-8 sm:gap-12 md:gap-16 items-center justify-center px-4'>
-                                <img src='/img/dotnet-logo.svg' alt='DotNet' class='h-12 w-auto transition-transform duration-500 hover:scale-110 drop-shadow-md' />
-                                <img src='/img/csharp.DJ9MidBD_1dalL.svg' alt='C#' class='h-12 w-auto transition-transform duration-500 hover:scale-110 drop-shadow-md' />
-                                <img src='/img/postgresql.webp' alt='PostgreSQL' class='h-12 w-auto transition-transform duration-500 hover:scale-110 drop-shadow-md' />
-                                <img src='/img/htmx-logo.png' alt='HTMX' class='h-8 w-auto transition-transform duration-500 hover:scale-110 drop-shadow-md' />
-                                <img src='/img/typescript.C9-blvjE_1dalL.svg' alt='TypeScript' class='h-12 w-auto transition-transform duration-500 hover:scale-110 drop-shadow-md' />
-                                <img src='/img/preact-logo.svg' alt='Preact' class='h-14 w-auto transition-transform duration-500 hover:scale-110 drop-shadow-md' />
-                                <img src='/img/lavinmq.png' alt='LavinMQ' class='h-14 w-auto transition-transform duration-500 hover:scale-110 drop-shadow-md' />
-                                <img src='/img/wolverine-logo.png' alt='Wolverine' class='h-14 w-auto transition-transform duration-500 hover:scale-110 drop-shadow-md' />
-                                <img src='/img/maui-icon.oIIgefok_ZfsSNl.webp' alt='MAUI' class='h-12 w-auto transition-transform duration-500 hover:scale-110 drop-shadow-md' />
-                                <img src='/img/hydro_logo_s3.svg' alt='S3' class='h-12 w-auto transition-transform duration-500 hover:scale-110 drop-shadow-md' />
-                            </div>
-                        </div>
-                    </div>
-                </div>",
-            Order = 1
-        };
-
-        return (
-            new PageDocument
-            {
-                Id = Snowflake.NewId(),
-                Kind = PageKind.Homepage,
-                Slug = "/",
-                Path = "/",
-                Depth = 0,
-                Order = 0,
-                Title = Normalize(request.HomepageTitle),
-                Summary = homepageSummary,
-                SeoTitle = $"{Normalize(request.HomepageTitle)} | {Normalize(request.SiteName)}",
-                SeoDescription = $"Welcome to {Normalize(request.SiteName)}. A modern CMS built on .NET 10, Marten, and Microsoft Orleans.",
-                Blocks = new List<EditorBlock>
-                {
-                    new() { Type = "boring_hero", MainText = Normalize(request.HomepageTitle), SubText = homepageSummary, BackgroundImage = "/assets/hero-01.svg", FullWidth = true },
-                    new() { Type = "content", Content = bodyBlock.Content }
-                },
-                LayoutRegions =
-                [
-                    new LayoutRegion
-                    {
-                        Name = "MainContent",
-                        Order = 0,
-                        Columns =
-                        [
-                            new LayoutColumn
-                            {
-                                Width = 12,
-                                Order = 0,
-                                Blocks =
-                                [
-                                    new BlockPlacement { BlockId = heroBlock.Id, BlockType = heroBlock.BlockType, Order = 0 },
-                                    new BlockPlacement { BlockId = bodyBlock.Id, BlockType = bodyBlock.BlockType, Order = 1 }
-                                ]
-                            }
-                        ]
-                    }
-                ],
-                PublicationState = ContentPublicationState.Published
-            },
-            new List<BlockBase> { heroBlock, bodyBlock }
-        );
     }
 
-    private static (PageDocument Page, List<BlockBase> Blocks) BuildBlogListingPage(SeedDatabaseRequest request)
+
+    /// <summary>
+    /// Builds the default-culture blog listing metadata before HTML content is attached.
+    /// </summary>
+    private static PageDocument BuildBlogListingPage(SeedDatabaseRequest request)
     {
-        var headingBlock = new HeadingBlock
+        return new PageDocument
         {
             Id = Snowflake.NewId(),
-            Level = 1,
-            Text = Normalize(request.BlogName),
-            Order = 0
+            Kind = PageKind.BlogListing,
+            Slug = "blog",
+            Path = "/blog",
+            Depth = 0,
+            Order = 0,
+            Title = Normalize(request.BlogName),
+            Summary = $"Updates and field notes from {Normalize(request.SiteName)}.",
+            SeoTitle = $"{Normalize(request.BlogName)} | {Normalize(request.SiteName)}",
+            SeoDescription = $"Read the latest posts from {Normalize(request.SiteName)}.",
+            PublicationState = ContentPublicationState.Published
         };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = "<p>Ten example posts are already published so the site is usable right away.</p>",
-            Order = 1
-        };
-
-        return (
-            new PageDocument
-            {
-                Id = Snowflake.NewId(),
-                Kind = PageKind.BlogListing,
-                Slug = "blog",
-                Path = "/blog",
-                Depth = 0,
-                Order = 0,
-                Title = Normalize(request.BlogName),
-                Summary = $"Updates and field notes from {Normalize(request.SiteName)}.",
-                SeoTitle = $"{Normalize(request.BlogName)} | {Normalize(request.SiteName)}",
-                SeoDescription = $"Read the latest posts from {Normalize(request.SiteName)}.",
-                Blocks = new List<EditorBlock>
-                {
-                    new() { Type = "text", Content = Normalize(request.BlogName) },
-                    new() { Type = "content", Content = bodyBlock.Content }
-                },
-                LayoutRegions =
-                [
-                    new LayoutRegion
-                    {
-                        Name = "MainContent",
-                        Order = 0,
-                        Columns =
-                        [
-                            new LayoutColumn
-                            {
-                                Width = 12,
-                                Order = 0,
-                                Blocks =
-                                [
-                                    new BlockPlacement { BlockId = headingBlock.Id, BlockType = headingBlock.BlockType, Order = 0 },
-                                    new BlockPlacement { BlockId = bodyBlock.Id, BlockType = bodyBlock.BlockType, Order = 1 }
-                                ]
-                            }
-                        ]
-                    }
-                ],
-                PublicationState = ContentPublicationState.Published
-            },
-            new List<BlockBase> { headingBlock, bodyBlock }
-        );
     }
 
-    private static (PageDocument Page, List<BlockBase> Blocks) BuildAboutPage()
+
+    /// <summary>
+    /// Builds the default-culture about-page metadata.
+    /// </summary>
+    private static PageDocument BuildAboutPage()
     {
         const string summary = "Learn more about our mission and the team behind the platform.";
-        var heroBlock = new BoringHeroBlock
+
+        return new PageDocument
         {
             Id = Snowflake.NewId(),
+            Kind = PageKind.Standard,
+            Slug = "about",
+            Path = "/about",
+            Depth = 0,
+            Order = 0,
             Title = "About Us",
             Summary = summary,
-            FullWidth = true,
-            Order = 0
+            SeoTitle = "About Us | Aero CMS",
+            SeoDescription = "Discover our story, mission, and commitment to building great digital experiences.",
+            PublicationState = ContentPublicationState.Published
         };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = "<p class='text-lg leading-relaxed text-slate-700 mb-6'>We believe that content management should be intuitive, performant, and extensible. Our team is dedicated to building tools that empower creators to share their vision without technical friction.</p>" +
-                      "<p class='text-lg leading-relaxed text-slate-700'>Founded on the principles of clarity and engineering excellence, Aero CMS is the culmination of years of experience in distributed systems and modern web architecture.</p>",
-            Order = 1
-        };
-
-        return (
-            new PageDocument
-            {
-                Id = Snowflake.NewId(),
-                Kind = PageKind.Standard,
-                Slug = "about",
-                Path = "/about",
-                Depth = 0,
-                Order = 0,
-                Title = "About Us",
-                Summary = summary,
-                SeoTitle = "About Us | Aero CMS",
-                SeoDescription = "Discover our story, mission, and commitment to building great digital experiences.",
-                Blocks = new List<EditorBlock>
-                {
-                    new() { Type = "boring_hero", MainText = "About Us", SubText = summary, FullWidth = true },
-                    new() { Type = "content", Content = bodyBlock.Content }
-                },
-                LayoutRegions =
-                [
-                    new LayoutRegion
-                    {
-                        Name = "MainContent",
-                        Order = 0,
-                        Columns =
-                        [
-                            new LayoutColumn
-                            {
-                                Width = 12,
-                                Order = 0,
-                                Blocks =
-                                [
-                                    new BlockPlacement { BlockId = heroBlock.Id, BlockType = heroBlock.BlockType, Order = 0 },
-                                    new BlockPlacement { BlockId = bodyBlock.Id, BlockType = bodyBlock.BlockType, Order = 1 }
-                                ]
-                            }
-                        ]
-                    }
-                ],
-                PublicationState = ContentPublicationState.Published
-            },
-            new List<BlockBase> { heroBlock, bodyBlock }
-        );
     }
 
-    private static (PageDocument Page, List<BlockBase> Blocks) BuildContactPage()
+
+    /// <summary>
+    /// Builds the default-culture contact-page metadata.
+    /// </summary>
+    private static PageDocument BuildContactPage()
     {
         const string summary = "Get in touch with our team.";
-        var heroBlock = new BoringHeroBlock
+
+        return new PageDocument
         {
             Id = Snowflake.NewId(),
+            Kind = PageKind.Standard,
+            Slug = "contact",
+            Path = "/contact",
+            Depth = 0,
+            Order = 0,
             Title = "Contact Us",
             Summary = summary,
-            FullWidth = true,
-            Order = 0
+            SeoTitle = "Contact Us | Aero CMS",
+            SeoDescription = "Have questions? We'd love to hear from you. Send us a message today.",
+            PublicationState = ContentPublicationState.Published
         };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = "<p class='text-lg leading-relaxed text-slate-700 mb-8'>Have a question or looking to collaborate? We'd love to hear from you. Our team typically responds within 24 hours.</p>",
-            Order = 1
-        };
-        var ctaBlock = new CtaBlock
-        {
-            Id = Snowflake.NewId(),
-            Text = "Send Us a Message",
-            Url = "mailto:hello@example.com",
-            Style = "primary",
-            Order = 2
-        };
-
-        return (
-            new PageDocument
-            {
-                Id = Snowflake.NewId(),
-                Kind = PageKind.Standard,
-                Slug = "contact",
-                Path = "/contact",
-                Depth = 0,
-                Order = 0,
-                Title = "Contact Us",
-                Summary = summary,
-                SeoTitle = "Contact Us | Aero CMS",
-                SeoDescription = "Have questions? We'd love to hear from you. Send us a message today.",
-                Blocks = new List<EditorBlock>
-                {
-                    new() { Type = "boring_hero", MainText = "Contact Us", SubText = summary, FullWidth = true },
-                    new() { Type = "content", Content = bodyBlock.Content },
-                    new() { Type = "aero_cta", MainText = ctaBlock.Text, CtaText = ctaBlock.Text, CtaUrl = ctaBlock.Url }
-                },
-                LayoutRegions =
-                [
-                    new LayoutRegion
-                    {
-                        Name = "MainContent",
-                        Order = 0,
-                        Columns =
-                        [
-                            new LayoutColumn
-                            {
-                                Width = 12,
-                                Order = 0,
-                                Blocks =
-                                [
-                                    new BlockPlacement { BlockId = heroBlock.Id, BlockType = heroBlock.BlockType, Order = 0 },
-                                    new BlockPlacement { BlockId = bodyBlock.Id, BlockType = bodyBlock.BlockType, Order = 1 },
-                                    new BlockPlacement { BlockId = ctaBlock.Id, BlockType = ctaBlock.BlockType, Order = 2 }
-                                ]
-                            }
-                        ]
-                    }
-                ],
-                PublicationState = ContentPublicationState.Published
-            },
-            new List<BlockBase> { heroBlock, bodyBlock, ctaBlock }
-        );
     }
 
-    private static (PageDocument Page, List<BlockBase> Blocks) BuildPrivacyPage()
+
+    /// <summary>
+    /// Builds the default-culture privacy-page metadata.
+    /// </summary>
+    private static PageDocument BuildPrivacyPage()
     {
         const string summary = "Our commitment to your privacy and data protection.";
-        var heroBlock = new BoringHeroBlock
+
+        return new PageDocument
         {
             Id = Snowflake.NewId(),
+            Kind = PageKind.Standard,
+            Slug = "privacy",
+            Path = "/privacy",
+            Depth = 0,
+            Order = 0,
             Title = "Privacy Policy",
             Summary = summary,
-            FullWidth = true,
-            Order = 0
+            SeoTitle = "Privacy Policy | Aero CMS",
+            SeoDescription = "Learn how we collect, use, and protect your personal information.",
+            PublicationState = ContentPublicationState.Published
         };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = "<p class='text-lg leading-relaxed text-slate-700 mb-6'>We take your privacy seriously. This Privacy Policy explains how we collect, use, and protect your personal information when you use our site.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Information We Collect</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>We may collect information you provide directly, such as your name and email address when you contact us or sign up for updates. We also automatically collect certain information about your device and how you interact with our site.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>How We Use Information</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>We use the information we collect to provide, maintain, and improve our services, to communicate with you, and to comply with legal obligations.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Data Sharing</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>We do not sell your personal information. We may share data with trusted service providers who help us operate our site, subject to confidentiality agreements.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Your Rights</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>You have the right to access, correct, or delete your personal data. Contact us to exercise these rights.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Contact</h2>" +
-                      "<p class='leading-relaxed text-slate-600'>If you have questions about this policy, please reach out through our contact page.</p>",
-            Order = 1
-        };
-
-        return (
-            new PageDocument
-            {
-                Id = Snowflake.NewId(),
-                Kind = PageKind.Standard,
-                Slug = "privacy",
-                Path = "/privacy",
-                Depth = 0,
-                Order = 0,
-                Title = "Privacy Policy",
-                Summary = summary,
-                SeoTitle = "Privacy Policy | Aero CMS",
-                SeoDescription = "Learn how we collect, use, and protect your personal information.",
-                Blocks = new List<EditorBlock>
-                {
-                    new() { Type = "boring_hero", MainText = "Privacy Policy", SubText = summary, FullWidth = true },
-                    new() { Type = "content", Content = bodyBlock.Content }
-                },
-                LayoutRegions =
-                [
-                    new LayoutRegion
-                    {
-                        Name = "MainContent",
-                        Order = 0,
-                        Columns =
-                        [
-                            new LayoutColumn
-                            {
-                                Width = 12, Order = 0,
-                                Blocks =
-                                [
-                                    new BlockPlacement { BlockId = heroBlock.Id, BlockType = heroBlock.BlockType, Order = 0 },
-                                    new BlockPlacement { BlockId = bodyBlock.Id, BlockType = bodyBlock.BlockType, Order = 1 }
-                                ]
-                            }
-                        ]
-                    }
-                ],
-                PublicationState = ContentPublicationState.Published
-            },
-            new List<BlockBase> { heroBlock, bodyBlock }
-        );
     }
 
-    private static (PageDocument Page, List<BlockBase> Blocks) BuildTermsPage()
+
+    /// <summary>
+    /// Builds the default-culture terms-page metadata.
+    /// </summary>
+    private static PageDocument BuildTermsPage()
     {
         const string summary = "Terms and conditions governing the use of our site.";
-        var heroBlock = new BoringHeroBlock
+
+        return new PageDocument
         {
             Id = Snowflake.NewId(),
+            Kind = PageKind.Standard,
+            Slug = "terms",
+            Path = "/terms",
+            Depth = 0,
+            Order = 0,
             Title = "Terms of Service",
             Summary = summary,
-            FullWidth = true,
-            Order = 0
+            SeoTitle = "Terms of Service | Aero CMS",
+            SeoDescription = "Read the terms and conditions for using our site.",
+            PublicationState = ContentPublicationState.Published
         };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = "<p class='text-lg leading-relaxed text-slate-700 mb-6'>By accessing and using this site, you agree to be bound by the following terms and conditions. Please read them carefully.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Use of the Site</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>You may use our site for lawful purposes only. You agree not to misuse or interfere with the operation of the site.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Intellectual Property</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>All content on this site, including text, graphics, logos, and software, is the property of Aero CMS or its licensors and is protected by copyright and other intellectual property laws.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Limitation of Liability</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>We strive to provide accurate and up-to-date information, but we make no warranties regarding the completeness or accuracy of the content. Use the site at your own risk.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Changes to These Terms</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>We may revise these terms at any time. Continued use of the site after changes constitutes acceptance of the new terms.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Contact</h2>" +
-                      "<p class='leading-relaxed text-slate-600'>If you have questions about these terms, please reach out through our contact page.</p>",
-            Order = 1
-        };
-
-        return (
-            new PageDocument
-            {
-                Id = Snowflake.NewId(),
-                Kind = PageKind.Standard,
-                Slug = "terms",
-                Path = "/terms",
-                Depth = 0,
-                Order = 0,
-                Title = "Terms of Service",
-                Summary = summary,
-                SeoTitle = "Terms of Service | Aero CMS",
-                SeoDescription = "Read the terms and conditions for using our site.",
-                Blocks = new List<EditorBlock>
-                {
-                    new() { Type = "boring_hero", MainText = "Terms of Service", SubText = summary, FullWidth = true },
-                    new() { Type = "content", Content = bodyBlock.Content }
-                },
-                LayoutRegions =
-                [
-                    new LayoutRegion
-                    {
-                        Name = "MainContent",
-                        Order = 0,
-                        Columns =
-                        [
-                            new LayoutColumn
-                            {
-                                Width = 12, Order = 0,
-                                Blocks =
-                                [
-                                    new BlockPlacement { BlockId = heroBlock.Id, BlockType = heroBlock.BlockType, Order = 0 },
-                                    new BlockPlacement { BlockId = bodyBlock.Id, BlockType = bodyBlock.BlockType, Order = 1 }
-                                ]
-                            }
-                        ]
-                    }
-                ],
-                PublicationState = ContentPublicationState.Published
-            },
-            new List<BlockBase> { heroBlock, bodyBlock }
-        );
     }
 
-    private static (PageDocument Page, List<BlockBase> Blocks) BuildCookiesPage()
+
+    /// <summary>
+    /// Builds the default-culture cookie-policy metadata.
+    /// </summary>
+    private static PageDocument BuildCookiesPage()
     {
         const string summary = "How we use cookies to improve your browsing experience.";
-        var heroBlock = new BoringHeroBlock
+
+        return new PageDocument
         {
             Id = Snowflake.NewId(),
+            Kind = PageKind.Standard,
+            Slug = "cookies",
+            Path = "/cookies",
+            Depth = 0,
+            Order = 0,
             Title = "Cookie Policy",
             Summary = summary,
-            FullWidth = true,
-            Order = 0
+            SeoTitle = "Cookie Policy | Aero CMS",
+            SeoDescription = "Learn how we use cookies and how you can manage them.",
+            PublicationState = ContentPublicationState.Published
         };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = "<p class='text-lg leading-relaxed text-slate-700 mb-6'>This Cookie Policy explains what cookies are, how we use them, and your choices regarding their use.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>What Are Cookies?</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>Cookies are small text files stored on your device when you visit a website. They help websites remember your preferences, improve performance, and provide a more personalized experience.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>How We Use Cookies</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>We use essential cookies for site functionality, analytics cookies to understand how visitors use our site, and preference cookies to remember your settings.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Managing Cookies</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>Most browsers allow you to control cookies through their settings. You can block or delete cookies, but this may affect your experience on our site.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Third-Party Cookies</h2>" +
-                      "<p class='leading-relaxed text-slate-600 mb-4'>Some third-party services we use may also set cookies on your device. These are governed by the respective third-party privacy policies.</p>" +
-                      "<h2 class='text-xl font-bold text-slate-900 mt-8 mb-4'>Contact</h2>" +
-                      "<p class='leading-relaxed text-slate-600'>If you have questions about our cookie policy, please reach out through our contact page.</p>",
-            Order = 1
-        };
-
-        return (
-            new PageDocument
-            {
-                Id = Snowflake.NewId(),
-                Kind = PageKind.Standard,
-                Slug = "cookies",
-                Path = "/cookies",
-                Depth = 0,
-                Order = 0,
-                Title = "Cookie Policy",
-                Summary = summary,
-                SeoTitle = "Cookie Policy | Aero CMS",
-                SeoDescription = "Learn how we use cookies and how you can manage them.",
-                Blocks = new List<EditorBlock>
-                {
-                    new() { Type = "boring_hero", MainText = "Cookie Policy", SubText = summary, FullWidth = true },
-                    new() { Type = "content", Content = bodyBlock.Content }
-                },
-                LayoutRegions =
-                [
-                    new LayoutRegion
-                    {
-                        Name = "MainContent",
-                        Order = 0,
-                        Columns =
-                        [
-                            new LayoutColumn
-                            {
-                                Width = 12, Order = 0,
-                                Blocks =
-                                [
-                                    new BlockPlacement { BlockId = heroBlock.Id, BlockType = heroBlock.BlockType, Order = 0 },
-                                    new BlockPlacement { BlockId = bodyBlock.Id, BlockType = bodyBlock.BlockType, Order = 1 }
-                                ]
-                            }
-                        ]
-                    }
-                ],
-                PublicationState = ContentPublicationState.Published
-            },
-            new List<BlockBase> { heroBlock, bodyBlock }
-        );
     }
 
-    private static (PageDocument Page, List<BlockBase> Blocks) BuildSpanishHomepage(
+
+    /// <summary>
+    /// Builds the Spanish (Mexico) home-page variant for an existing translation group.
+    /// </summary>
+    private static PageDocument BuildSpanishHomepage(
         SeedDatabaseRequest request,
         long TranslationGroupId)
     {
         var title = $"Bienvenido a {Normalize(request.SiteName)}";
         var summary = "Una plataforma de contenido modular, rapida y preparada para sitios modernos.";
-        var heroBlock = new BoringHeroBlock
+
+        return new PageDocument
         {
             Id = Snowflake.NewId(),
+            SiteId = 0,
+            TranslationGroupId = TranslationGroupId,
+            Culture = "es-MX",
+            Kind = PageKind.Homepage,
+            Slug = "/",
+            Path = "/",
+            Depth = 0,
+            Order = 0,
             Title = title,
             Summary = summary,
-            BackgroundImageUrl = "/media/data-center.png",
-            FullWidth = true,
-            Order = 0
+            SeoTitle = $"{title} | {Normalize(request.SiteName)}",
+            SeoDescription = $"Bienvenido a {Normalize(request.SiteName)}.",
+            PublicationState = ContentPublicationState.Published
         };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = "<p class='text-xl leading-relaxed text-slate-700 mb-8'><strong>Aero CMS</strong> ayuda a equipos a crear, organizar y publicar contenido con un flujo claro y flexible.</p>" +
-                      "<p class='text-lg leading-relaxed text-slate-600'>Este sitio incluye una pagina principal, blog, navegacion y pie de pagina listos para personalizar en espanol.</p>",
-            Order = 1
-        };
-
-        return (
-            new PageDocument
-            {
-                Id = Snowflake.NewId(),
-                SiteId = 0,
-                TranslationGroupId = TranslationGroupId,
-                Culture = "es-MX",
-                Kind = PageKind.Homepage,
-                Slug = "/",
-                Path = "/",
-                Depth = 0,
-                Order = 0,
-                Title = title,
-                Summary = summary,
-                SeoTitle = $"{title} | {Normalize(request.SiteName)}",
-                SeoDescription = $"Bienvenido a {Normalize(request.SiteName)}.",
-                Blocks =
-                [
-                    new() { Type = "boring_hero", MainText = title, SubText = summary, BackgroundImage = "/assets/hero-01.svg", FullWidth = true },
-                    new() { Type = "content", Content = bodyBlock.Content }
-                ],
-                LayoutRegions = BuildSingleColumnLayout(heroBlock, bodyBlock),
-                PublicationState = ContentPublicationState.Published
-            },
-            [heroBlock, bodyBlock]
-        );
     }
 
-    private static (PageDocument Page, List<BlockBase> Blocks) BuildSpanishBlogListingPage(
+
+    /// <summary>
+    /// Builds the Spanish (Mexico) blog-listing variant for an existing translation group.
+    /// </summary>
+    private static PageDocument BuildSpanishBlogListingPage(
         SeedDatabaseRequest request,
         long TranslationGroupId)
     {
-        var headingBlock = new HeadingBlock
+        return new PageDocument
         {
             Id = Snowflake.NewId(),
-            Level = 1,
-            Text = "Blog",
-            Order = 0
+            TranslationGroupId = TranslationGroupId,
+            Culture = "es-MX",
+            Kind = PageKind.BlogListing,
+            Slug = "blog",
+            Path = "/blog",
+            Depth = 0,
+            Order = 0,
+            Title = "Blog",
+            Summary = $"Novedades y notas de {Normalize(request.SiteName)}.",
+            SeoTitle = $"Blog | {Normalize(request.SiteName)}",
+            SeoDescription = $"Lee las publicaciones mas recientes de {Normalize(request.SiteName)}.",
+            PublicationState = ContentPublicationState.Published
         };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = "<p>Notas, novedades y articulos publicados por el equipo.</p>",
-            Order = 1
-        };
-
-        return (
-            new PageDocument
-            {
-                Id = Snowflake.NewId(),
-                TranslationGroupId = TranslationGroupId,
-                Culture = "es-MX",
-                Kind = PageKind.BlogListing,
-                Slug = "blog",
-                Path = "/blog",
-                Depth = 0,
-                Order = 0,
-                Title = "Blog",
-                Summary = $"Novedades y notas de {Normalize(request.SiteName)}.",
-                SeoTitle = $"Blog | {Normalize(request.SiteName)}",
-                SeoDescription = $"Lee las publicaciones mas recientes de {Normalize(request.SiteName)}.",
-                Blocks =
-                [
-                    new() { Type = "text", Content = "Blog" },
-                    new() { Type = "content", Content = bodyBlock.Content }
-                ],
-                LayoutRegions = BuildSingleColumnLayout(headingBlock, bodyBlock),
-                PublicationState = ContentPublicationState.Published
-            },
-            [headingBlock, bodyBlock]
-        );
     }
 
-    private static (PageDocument Page, List<BlockBase> Blocks) BuildSpanishAboutPage(long TranslationGroupId)
+
+    /// <summary>
+    /// Builds the Spanish (Mexico) about-page variant for an existing translation group.
+    /// </summary>
+    private static PageDocument BuildSpanishAboutPage(long TranslationGroupId)
     {
         const string title = "Acerca de";
         const string summary = "Conoce nuestra mision y la historia detras de la plataforma.";
-        var heroBlock = new BoringHeroBlock
+
+        return new PageDocument
         {
             Id = Snowflake.NewId(),
+            TranslationGroupId = TranslationGroupId,
+            Culture = "es-MX",
+            Kind = PageKind.Standard,
+            Slug = "acerca-de",
+            Path = "/acerca-de",
+            Depth = 0,
+            Order = 0,
             Title = title,
             Summary = summary,
-            FullWidth = true,
-            Order = 0
+            SeoTitle = "Acerca de | Aero CMS",
+            SeoDescription = "Conoce nuestra historia y nuestra forma de construir experiencias digitales.",
+            PublicationState = ContentPublicationState.Published
         };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = "<p class='text-lg leading-relaxed text-slate-700 mb-6'>Creemos que la gestion de contenido debe ser clara, rapida y extensible.</p>" +
-                      "<p class='text-lg leading-relaxed text-slate-700'>Aero CMS esta disenado para que los equipos publiquen con confianza sin perder flexibilidad tecnica.</p>",
-            Order = 1
-        };
-
-        return (
-            new PageDocument
-            {
-                Id = Snowflake.NewId(),
-                TranslationGroupId = TranslationGroupId,
-                Culture = "es-MX",
-                Kind = PageKind.Standard,
-                Slug = "acerca-de",
-                Path = "/acerca-de",
-                Depth = 0,
-                Order = 0,
-                Title = title,
-                Summary = summary,
-                SeoTitle = "Acerca de | Aero CMS",
-                SeoDescription = "Conoce nuestra historia y nuestra forma de construir experiencias digitales.",
-                Blocks =
-                [
-                    new() { Type = "boring_hero", MainText = title, SubText = summary, FullWidth = true },
-                    new() { Type = "content", Content = bodyBlock.Content }
-                ],
-                LayoutRegions = BuildSingleColumnLayout(heroBlock, bodyBlock),
-                PublicationState = ContentPublicationState.Published
-            },
-            [heroBlock, bodyBlock]
-        );
     }
 
-    private static (PageDocument Page, List<BlockBase> Blocks) BuildSpanishContactPage(long TranslationGroupId)
+
+    /// <summary>
+    /// Builds the Spanish (Mexico) contact-page variant for an existing translation group.
+    /// </summary>
+    private static PageDocument BuildSpanishContactPage(long TranslationGroupId)
     {
         const string title = "Contacto";
         const string summary = "Ponte en contacto con nuestro equipo.";
-        var heroBlock = new BoringHeroBlock
+
+        return new PageDocument
         {
             Id = Snowflake.NewId(),
+            TranslationGroupId = TranslationGroupId,
+            Culture = "es-MX",
+            Kind = PageKind.Standard,
+            Slug = "contacto",
+            Path = "/contacto",
+            Depth = 0,
+            Order = 0,
             Title = title,
             Summary = summary,
-            FullWidth = true,
-            Order = 0
+            SeoTitle = "Contacto | Aero CMS",
+            SeoDescription = "Tienes preguntas? Envia un mensaje al equipo.",
+            PublicationState = ContentPublicationState.Published
         };
-        var bodyBlock = new RichTextBlock
-        {
-            Id = Snowflake.NewId(),
-            Content = "<p class='text-lg leading-relaxed text-slate-700 mb-8'>Tienes una pregunta o quieres colaborar? Nos encantaria saber de ti.</p>",
-            Order = 1
-        };
-        var ctaBlock = new CtaBlock
-        {
-            Id = Snowflake.NewId(),
-            Text = "Enviar un mensaje",
-            Url = "mailto:hello@example.com",
-            Style = "primary",
-            Order = 2
-        };
-
-        return (
-            new PageDocument
-            {
-                Id = Snowflake.NewId(),
-                TranslationGroupId = TranslationGroupId,
-                Culture = "es-MX",
-                Kind = PageKind.Standard,
-                Slug = "contacto",
-                Path = "/contacto",
-                Depth = 0,
-                Order = 0,
-                Title = title,
-                Summary = summary,
-                SeoTitle = "Contacto | Aero CMS",
-                SeoDescription = "Tienes preguntas? Envia un mensaje al equipo.",
-                Blocks =
-                [
-                    new() { Type = "boring_hero", MainText = title, SubText = summary, FullWidth = true },
-                    new() { Type = "content", Content = bodyBlock.Content },
-                    new() { Type = "aero_cta", MainText = ctaBlock.Text, CtaText = ctaBlock.Text, CtaUrl = ctaBlock.Url }
-                ],
-                LayoutRegions =
-                [
-                    new LayoutRegion
-                    {
-                        Name = "MainContent",
-                        Order = 0,
-                        Columns =
-                        [
-                            new LayoutColumn
-                            {
-                                Width = 12,
-                                Order = 0,
-                                Blocks =
-                                [
-                                    new BlockPlacement { BlockId = heroBlock.Id, BlockType = heroBlock.BlockType, Order = 0 },
-                                    new BlockPlacement { BlockId = bodyBlock.Id, BlockType = bodyBlock.BlockType, Order = 1 },
-                                    new BlockPlacement { BlockId = ctaBlock.Id, BlockType = ctaBlock.BlockType, Order = 2 }
-                                ]
-                            }
-                        ]
-                    }
-                ],
-                PublicationState = ContentPublicationState.Published
-            },
-            [heroBlock, bodyBlock, ctaBlock]
-        );
     }
 
+
+    /// <summary>
+    /// Builds tags and randomized starter posts without storing them.
+    /// </summary>
+    /// <remarks>Like counts and three-tag selections are intentionally non-deterministic.</remarks>
     private static (IReadOnlyList<PostDocument> Posts, IReadOnlyList<Tag> Tags) BuildStarterBlogContent(SeedDatabaseRequest request)
     {
         var random = new Random();
@@ -1783,7 +1721,7 @@ public sealed class SeedDatabaseService(
                 $"{H}pexels-34077030.jpg", random.Next(1, 1001)),
             BuildPost(Snowflake.NewId(), "behind-the-scenes-building-a-content-management-system", "Behind the Scenes: Building a Content Management System",
                 "A deep dive into the technical decisions that power our content platform.",
-                "# Behind the Scenes: Building a Content Management System\n\nCreating a CMS from scratch is both exhilarating and challenging. In this post, we're pulling back the curtain on the architectural decisions that shape our platform.\n\nWe chose **.NET 10** for its performance and robust ecosystem. **MartenDB** provides the document storage layer, giving us flexibility in our schema while maintaining query performance. The block-based content model allows for rich, modular layouts.\n\nThe result is a system that's fast, flexible, and fun to use. Stay tuned for more technical deep dives.\n\n> The best systems are those that disappear, letting creators focus on what matters&#8212;creating.\n\n&#8212; Our Team",
+                "# Behind the Scenes: Building a Content Management System\n\nCreating a CMS from scratch is both exhilarating and challenging. In this post, we're pulling back the curtain on the architectural decisions that shape our platform.\n\nWe chose **.NET 10** for its performance and robust ecosystem. **AeroDB** provides the document storage layer, giving us flexibility in our schema while maintaining query performance. The block-based content model allows for rich, modular layouts.\n\nThe result is a system that's fast, flexible, and fun to use. Stay tuned for more technical deep dives.\n\n> The best systems are those that disappear, letting creators focus on what matters&#8212;creating.\n\n&#8212; Our Team",
                 [tagMap["architecture"], tagMap["cms"], tagMap[".net"]],
                 $"{H}pexels-27254940.jpg", random.Next(1, 1001)),
             BuildPost(Snowflake.NewId(), "design-principles-for-modern-web-platforms", "Design Principles for Modern Web Platforms",
@@ -1803,7 +1741,7 @@ public sealed class SeedDatabaseService(
                 $"{H}pexels-36391026.jpg", random.Next(1, 1001)),
             BuildPost(Snowflake.NewId(), "scaling-postgres-for-high-traffic", "Scaling Postgres for High Traffic",
                 "Lessons learned from optimizing our database layer for performance.",
-                "# Scaling Postgres for High Traffic\n\nPostgreSQL is remarkably capable, but pushing it to its limits requires thoughtfulness. Here's how we handle traffic spikes without breaking a sweat.\n\n**Indexing is everything.** Every query was analyzed and optimized. We use covering indexes for read-heavy paths, partial indexes for filtered queries, and GIN indexes for full-text search. The difference in performance is night and day.\n\n**Connection pooling is essential.** With Marten's pooling built-in, we reuse connections efficiently, avoiding the overhead of establishing new connections for each request.\n\n**And always, always monitor.** Query stats, connection counts, cache hit ratios&#8212;know your system's vital signs before problems arise.\n\n> Premature optimization is the root of all evil. But so is ignoring performance until it bites you.",
+                "# Scaling Postgres for High Traffic\n\nPostgreSQL is remarkably capable, but pushing it to its limits requires thoughtfulness. Here's how we handle traffic spikes without breaking a sweat.\n\n**Indexing is everything.** Every query was analyzed and optimized. We use covering indexes for read-heavy paths, partial indexes for filtered queries, and GIN indexes for full-text search. The difference in performance is night and day.\n\n**Connection pooling is essential.** With AeroDB's pooling built-in, we reuse connections efficiently, avoiding the overhead of establishing new connections for each request.\n\n**And always, always monitor.** Query stats, connection counts, cache hit ratios&#8212;know your system's vital signs before problems arise.\n\n> Premature optimization is the root of all evil. But so is ignoring performance until it bites you.",
                 [tagMap["postgresql"], tagMap["performance"], tagMap["database"]],
                 $"{H}pexels-34043108.jpg", random.Next(1, 1001)),
             BuildPost(Snowflake.NewId(), "embracing-blazor-and-htmx", "Embracing Blazor and HTMX for Interactive UIs",
@@ -1858,11 +1796,9 @@ public sealed class SeedDatabaseService(
         return (posts, tags);
     }
 
-    private static List<BlockBase> BuildMarkdownContent(string markdown) =>
-    [
-        new MarkdownBlock { Id = Snowflake.NewId(), Content = markdown, Order = 0 }
-    ];
-
+    /// <summary>
+    /// Builds a published starter post with matching SEO metadata.
+    /// </summary>
     private static PostDocument BuildPost(long id, string slug, string title, string excerpt, string markdown, List<long>? tagIds = null, string? imageUrl = null, int likes = 0) =>
         new PostDocument
         {
@@ -1872,7 +1808,7 @@ public sealed class SeedDatabaseService(
             Excerpt = excerpt,
             SeoTitle = title,
             SeoDescription = excerpt,
-            Content = BuildMarkdownContent(markdown),
+            MarkdownContent = markdown,
             PublishedOn = DateTimeOffset.UtcNow,
             PublicationState = ContentPublicationState.Published,
             TagIds = tagIds ?? [],
@@ -1880,48 +1816,314 @@ public sealed class SeedDatabaseService(
             Likes = likes
         };
 
+    /// <summary>
+    /// Trims setup-supplied display text before it is copied into starter content.
+    /// </summary>
     private static string Normalize(string value)
         => value.Trim();
 
-    private static string ErrMsg(Result<PageDocument, AeroError> r) =>
-        r is Result<PageDocument, AeroError>.Failure f && f.Error is AeroError.Error e ? e.msg : "seed save failed";
+    /// <summary>
+    /// Wraps a required starter-content failure with the failed artifact's name.
+    /// </summary>
+    private static Result<bool, AeroError> StarterContentFailure(string artifact, AeroError error)
+    {
+        var detail = GetErrorMessages(error).FirstOrDefault() ?? "Starter content seeding failed.";
+        return Prelude.Fail<bool, AeroError>(
+            AeroError.CreateError($"Failed to seed {artifact}: {detail}"));
+    }
 
+    /// <summary>
+    /// Converts railway errors into user-facing setup failure messages.
+    /// </summary>
+    private static IReadOnlyList<string> GetErrorMessages(AeroError error)
+        => error switch
+        {
+            AeroError.Validation validation => validation.Errors,
+            AeroError.Error generic => [generic.msg],
+            AeroError.Cancelled cancelled => [cancelled.msg],
+            AeroError.NotAllowed notAllowed => [notAllowed.msg],
+            AeroError.NotFound notFound => [notFound.msg],
+            AeroError.Conflict conflict => [conflict.msg],
+            AeroError.Database database => [database.msg],
+            AeroError.Unauthorized unauthorized => [unauthorized.msg],
+            AeroError.Forbidden forbidden => [forbidden.msg],
+            AeroError.Timeout timeout => [timeout.msg],
+            AeroError.InvalidRequest invalidRequest => [invalidRequest.msg],
+            AeroError.BadRequest badRequest => [badRequest.msg],
+            AeroError.Exists exists => [exists.msg],
+            AeroError.NullReferro nullReference => [nullReference.msg],
+            AeroError.HttpRequest httpRequest => [httpRequest.msg ?? $"HTTP request failed with status {(int)httpRequest.code}."],
+            AeroError.Configuration configuration => [configuration.msg],
+            _ => ["Starter content seeding failed."]
+        };
+
+    private async Task ReconcilePageIdentitiesAsync(
+        IReadOnlyList<PageDocument> pages,
+        long siteId,
+        CancellationToken cancellationToken)
+    {
+        var existingPages = await session.Query<PageDocument>()
+            .Where(page => page.SiteId == siteId)
+            .ToListAsync(cancellationToken);
+        var references = pages
+            .Select(page => new
+            {
+                Page = page,
+                OriginalId = page.Id,
+                page.ParentId,
+                page.TranslationGroupId,
+                page.SourcePageId
+            })
+            .ToList();
+        var idMap = new Dictionary<long, long>();
+
+        foreach (var reference in references)
+        {
+            var page = reference.Page;
+            page.SiteId = siteId;
+            page.Culture = NormalizeCultureName(page.Culture);
+            page.Path = AliasDocument.NormalizePath(page.Path);
+            var existing = existingPages.FirstOrDefault(candidate =>
+                string.Equals(NormalizeCultureName(candidate.Culture), page.Culture, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(AliasDocument.NormalizePath(candidate.Path), page.Path, StringComparison.OrdinalIgnoreCase));
+            idMap[reference.OriginalId] = existing?.Id ?? reference.OriginalId;
+            if (existing is not null)
+            {
+                page.Id = existing.Id;
+            }
+        }
+
+        foreach (var reference in references)
+        {
+            reference.Page.ParentId = RemapReference(reference.ParentId, idMap);
+            reference.Page.TranslationGroupId = RemapReference(reference.TranslationGroupId, idMap);
+            reference.Page.SourcePageId = RemapReference(reference.SourcePageId, idMap);
+        }
+    }
+
+    private async Task ReconcileDocsPageIdentitiesAsync(
+        IReadOnlyList<DocsPage> docs,
+        long siteId,
+        CancellationToken cancellationToken)
+    {
+        var existingDocs = await session.Query<DocsPage>()
+            .Where(doc => doc.SiteId == siteId)
+            .ToListAsync(cancellationToken);
+        var references = docs
+            .Select(doc => new
+            {
+                Doc = doc,
+                OriginalId = doc.Id,
+                doc.ParentId,
+                doc.TranslationGroupId
+            })
+            .ToList();
+        var idMap = new Dictionary<long, long>();
+        var preservedTranslationGroups = new Dictionary<DocsPage, long?>();
+
+        foreach (var reference in references)
+        {
+            var doc = reference.Doc;
+            doc.SiteId = siteId;
+            doc.Culture = NormalizeCultureName(doc.Culture);
+            doc.Slug = NormalizeSeedSlug(doc.Slug);
+            var existing = existingDocs.FirstOrDefault(candidate =>
+                string.Equals(NormalizeCultureName(candidate.Culture), doc.Culture, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(NormalizeSeedSlug(candidate.Slug), doc.Slug, StringComparison.OrdinalIgnoreCase));
+            idMap[reference.OriginalId] = existing?.Id ?? reference.OriginalId;
+            preservedTranslationGroups[doc] = existing?.TranslationGroupId;
+            if (existing is not null)
+            {
+                doc.Id = existing.Id;
+            }
+        }
+
+        foreach (var reference in references)
+        {
+            reference.Doc.ParentId = RemapReference(reference.ParentId, idMap);
+            reference.Doc.TranslationGroupId = RemapReference(reference.TranslationGroupId, idMap)
+                ?? preservedTranslationGroups[reference.Doc];
+        }
+    }
+
+    private async Task<IReadOnlyDictionary<long, long>> ReconcileTagIdentitiesAsync(
+        IReadOnlyList<Tag> tags,
+        long siteId,
+        CancellationToken cancellationToken)
+    {
+        var existingTags = await session.Query<Tag>()
+            .Where(tag => tag.SiteId == siteId)
+            .ToListAsync(cancellationToken);
+        var idMap = new Dictionary<long, long>();
+
+        foreach (var tag in tags)
+        {
+            var originalId = tag.Id;
+            tag.SiteId = siteId;
+            tag.Slug = NormalizeSeedSlug(tag.Slug);
+            var existing = existingTags.FirstOrDefault(candidate =>
+                string.Equals(NormalizeSeedSlug(candidate.Slug), tag.Slug, StringComparison.OrdinalIgnoreCase));
+            idMap[originalId] = existing?.Id ?? originalId;
+            if (existing is not null)
+            {
+                tag.Id = existing.Id;
+            }
+        }
+
+        return idMap;
+    }
+
+    private async Task ReconcileTagTranslationIdentitiesAsync(
+        IReadOnlyList<TagTranslation> translations,
+        CancellationToken cancellationToken)
+    {
+        var tagIds = translations.Select(translation => translation.TagId).ToHashSet();
+        var existingTranslations = (await session.Query<TagTranslation>()
+                .ToListAsync(cancellationToken))
+            .Where(translation => tagIds.Contains(translation.TagId))
+            .ToList();
+
+        foreach (var translation in translations)
+        {
+            translation.Culture = NormalizeCultureName(translation.Culture);
+            var existing = existingTranslations.FirstOrDefault(candidate =>
+                candidate.TagId == translation.TagId
+                && string.Equals(
+                    NormalizeCultureName(candidate.Culture),
+                    translation.Culture,
+                    StringComparison.OrdinalIgnoreCase));
+            if (existing is not null)
+            {
+                translation.Id = existing.Id;
+            }
+        }
+    }
+
+    private async Task ReconcilePostIdentitiesAsync(
+        IReadOnlyList<PostDocument> posts,
+        long siteId,
+        CancellationToken cancellationToken)
+    {
+        var existingPosts = await session.Query<PostDocument>()
+            .Where(post => post.SiteId == siteId)
+            .ToListAsync(cancellationToken);
+        var references = posts
+            .Select(post => new
+            {
+                Post = post,
+                OriginalId = post.Id,
+                post.TranslationGroupId,
+                post.SourcePostId
+            })
+            .ToList();
+        var idMap = new Dictionary<long, long>();
+        var preservedTranslationGroups = new Dictionary<PostDocument, long?>();
+
+        foreach (var reference in references)
+        {
+            var post = reference.Post;
+            post.SiteId = siteId;
+            post.Culture = NormalizeCultureName(post.Culture);
+            post.Slug = NormalizeSeedSlug(post.Slug);
+            var existing = existingPosts.FirstOrDefault(candidate =>
+                string.Equals(NormalizeCultureName(candidate.Culture), post.Culture, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(NormalizeSeedSlug(candidate.Slug), post.Slug, StringComparison.OrdinalIgnoreCase));
+            idMap[reference.OriginalId] = existing?.Id ?? reference.OriginalId;
+            preservedTranslationGroups[post] = existing?.TranslationGroupId;
+            if (existing is not null)
+            {
+                post.Id = existing.Id;
+            }
+        }
+
+        foreach (var reference in references)
+        {
+            reference.Post.TranslationGroupId = RemapReference(reference.TranslationGroupId, idMap)
+                ?? preservedTranslationGroups[reference.Post];
+            reference.Post.SourcePostId = RemapReference(reference.SourcePostId, idMap);
+        }
+    }
+
+    private async Task ReconcileAliasIdentitiesAsync(
+        IReadOnlyList<AliasDocument> aliases,
+        long siteId,
+        string culture,
+        CancellationToken cancellationToken)
+    {
+        var normalizedCulture = NormalizeCultureName(culture);
+        var existingAliases = await session.Query<AliasDocument>()
+            .Where(alias => alias.SiteId == siteId)
+            .ToListAsync(cancellationToken);
+
+        foreach (var alias in aliases)
+        {
+            alias.SiteId = siteId;
+            alias.Culture = normalizedCulture;
+            alias.NormalizedOldPath = AliasDocument.NormalizePath(alias.OldPath);
+            var existing = existingAliases.FirstOrDefault(candidate =>
+                string.Equals(
+                    NormalizeCultureName(candidate.Culture),
+                    normalizedCulture,
+                    StringComparison.OrdinalIgnoreCase)
+                && string.Equals(
+                    AliasDocument.NormalizePath(candidate.NormalizedOldPath),
+                    alias.NormalizedOldPath,
+                    StringComparison.OrdinalIgnoreCase));
+            if (existing is not null)
+            {
+                alias.Id = existing.Id;
+            }
+        }
+    }
+
+    private static long? RemapReference(long? id, IReadOnlyDictionary<long, long> idMap)
+        => id is { } value && idMap.TryGetValue(value, out var remapped) ? remapped : id;
+
+    private static string NormalizeSeedSlug(string? slug)
+        => (slug ?? string.Empty).Trim().Trim('/').ToLowerInvariant();
+
+    /// <summary>
+    /// Saves a page draft and immediately publishes it when the save succeeds.
+    /// </summary>
+    private async Task<Result<PageDocument, AeroError>> SavePublishedPageAsync(
+        PageDocument page,
+        long authorizedSiteId,
+        CancellationToken cancellationToken)
+    {
+        var saved = await pageContentService.SaveAsync(page, authorizedSiteId, cancellationToken);
+        if (saved is Result<PageDocument, AeroError>.Failure saveFailure)
+        {
+            return saveFailure;
+        }
+
+        var published = await pagePublishingWorkflowService.PublishNowAsync(
+            page.Id,
+            authorizedSiteId,
+            cancellationToken);
+        return published is Result<bool, AeroError>.Failure publishFailure
+            ? Prelude.Fail<PageDocument, AeroError>(publishFailure.Error)
+            : saved;
+    }
+
+    /// <summary>
+    /// Assigns a page culture and initializes its translation group to its own identifier.
+    /// </summary>
     private static void StampPageCulture(PageDocument page, string culture)
     {
         page.Culture = culture;
         page.TranslationGroupId ??= page.Id;
     }
 
+    /// <summary>
+    /// Determines whether a separate Spanish (Mexico) variant should be seeded.
+    /// </summary>
     private static bool ShouldSeedSpanishMexico(string defaultCulture, IReadOnlyList<string> supportedCultures)
         => !string.Equals(defaultCulture, "es-MX", StringComparison.OrdinalIgnoreCase)
            && supportedCultures.Any(culture => string.Equals(culture, "es-MX", StringComparison.OrdinalIgnoreCase));
 
-    private static List<LayoutRegion> BuildSingleColumnLayout(params BlockBase[] blocks) =>
-    [
-        new LayoutRegion
-        {
-            Name = "MainContent",
-            Order = 0,
-            Columns =
-            [
-                new LayoutColumn
-                {
-                    Width = 12,
-                    Order = 0,
-                    Blocks = blocks
-                        .OrderBy(block => block.Order)
-                        .Select((block, index) => new BlockPlacement
-                        {
-                            BlockId = block.Id,
-                            BlockType = block.BlockType,
-                            Order = index
-                        })
-                        .ToList()
-                }
-            ]
-        }
-    ];
-
+    /// <summary>
+    /// Canonicalizes culture names, removes duplicates, and ensures the default is supported.
+    /// </summary>
     private static (string DefaultCulture, List<string> SupportedCultures) NormalizeCultureSettings(
         string? defaultCulture,
         IEnumerable<string>? supportedCultures)
@@ -1941,6 +2143,9 @@ public sealed class SeedDatabaseService(
         return (normalizedDefault, cultures.Count == 0 ? [normalizedDefault] : cultures);
     }
 
+    /// <summary>
+    /// Returns a canonical culture name or the site default when the input is blank or invalid.
+    /// </summary>
     private static string NormalizeCultureName(string? culture)
     {
         if (string.IsNullOrWhiteSpace(culture))
@@ -1958,6 +2163,9 @@ public sealed class SeedDatabaseService(
         }
     }
 
+    /// <summary>
+    /// Builds the fixed starter tag catalog with new Snowflake identifiers.
+    /// </summary>
     private static List<Tag> CreateTags()
     {
         var tagNames = new[]
@@ -1975,6 +2183,9 @@ public sealed class SeedDatabaseService(
         }).ToList();
     }
 
+    /// <summary>
+    /// Builds Spanish (Mexico) translations for recognized starter tags.
+    /// </summary>
     private static IReadOnlyList<TagTranslation> BuildSpanishMexicoTagTranslations(IReadOnlyList<Tag> tags)
     {
         var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -2018,6 +2229,9 @@ public sealed class SeedDatabaseService(
             .ToList();
     }
 
+    /// <summary>
+    /// Builds the initial published documentation hierarchy without storing it.
+    /// </summary>
     private List<DocsPage> BuildStarterDocsContent()
     {
         var docs = new List<DocsPage>();

@@ -4,6 +4,7 @@ using Aero.Cms.Modules.Setup.Configuration;
 using Aero.Cms.Modules.Setup.Endpoints;
 using Aero.Cms.Modules.Setup.Services;
 using Aero.Cms.Core;
+using Aero.Cms.Abstractions.Authentication;
 using Aero.AppServer;
 using Aero.AppServer.Startup;
 using Aero.Modular;
@@ -16,6 +17,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
+using AeroDB.Sable;
 
 namespace Aero.Cms.Modules.Setup;
 
@@ -23,31 +25,44 @@ namespace Aero.Cms.Modules.Setup;
 // todo - after setup runs it should autodisable itslf by setting hte Enabled = false and disable the aspnet core FeatureFlag and save to db
 
 /// <summary>
-/// Aero CMS infrastructure setup (database, caching, etc)
+/// Registers the bootstrap-safe setup surface and, once configured, runtime setup and import services.
 /// </summary>
 [Module(nameof(SetupModule))]
-public sealed class SetupModule : AeroModuleBase
+public sealed class SetupModule : AeroModuleBase, IConfigureAeroDB
 {
-    public override string Name => nameof(SetupModule);
+    /// <inheritdoc />
+public override string Name => nameof(SetupModule);
 
-    public override string Version => AeroConstants.Version;
+    /// <inheritdoc />
+public override string Version => AeroConstants.Version;
 
-    public override string Author => AeroConstants.Author;
-    public override short Order { get; } = -32768;
+    /// <inheritdoc />
+public override string Author => AeroConstants.Author;
+    /// <inheritdoc />
+public override short Order { get; } = -32768;
 
-    public override IReadOnlyList<string> Dependencies => [];
+    /// <inheritdoc />
+public override IReadOnlyList<string> Dependencies => [];
 
-    public override IReadOnlyList<string> Category => ["setup", "bootstrap"];
+    /// <inheritdoc />
+public override IReadOnlyList<string> Category => ["setup", "bootstrap"];
 
-    public override IReadOnlyList<string> Tags => ["setup", "bootstrap"];
+    /// <inheritdoc />
+public override IReadOnlyList<string> Tags => ["setup", "bootstrap"];
 
-    public override Dictionary<string, Uri> Urls { get; } = new()
+    /// <inheritdoc />
+public override Dictionary<string, Uri> Urls { get; } = new()
     {
         ["github"] = new Uri("https://github.com/microbian-systems/aerocms"),
         ["website"] = new Uri($"https://aerocms.io/modules/{nameof(SetupModule)}")
     };
 
-    public override void ConfigureServices(IServiceCollection services, IConfiguration? config = null, IHostEnvironment? env = null)
+    /// <inheritdoc />
+    /// <remarks>
+    /// Bootstrap-safe services are always registered. Services that require Identity or
+    /// AeroDB are registered only when the state is configured or running.
+    /// </remarks>
+public override void ConfigureServices(IServiceCollection services, IConfiguration? config = null, IHostEnvironment? env = null)
     {
         services.AddLocalization();
 
@@ -58,7 +73,20 @@ public sealed class SetupModule : AeroModuleBase
         // The route is discovered via AddAdditionalAssemblies in Program.cs
         services.AddOptions<AeroDbOptions>()
             .BindConfiguration("Aero:Embedded");
-        services.TryAddSingleton<IEnvironmentAppSettingsWriter, EnvironmentAppSettingsWriter>();
+        services.TryAddSingleton<IEnvironmentAppSettingsWriter>(_ =>
+        {
+            var configuredDirectory = config?["AeroCms:Configuration:SettingsDirectory"];
+            if (string.IsNullOrWhiteSpace(configuredDirectory))
+            {
+                throw new InvalidOperationException(
+                    "AEROCMS_SETUP_PERSISTENCE_REQUIRED: Setup persistence requires an explicit host-owned settings directory.");
+            }
+
+            var contentRoot = env?.ContentRootPath
+                ?? throw new InvalidOperationException(
+                    "AEROCMS_CONFIG_PATH_REQUIRED: Setup persistence requires the consuming host content root.");
+            return new EnvironmentAppSettingsWriter(Path.GetFullPath(configuredDirectory, contentRoot));
+        });
         services.TryAddSingleton<InfisicalBootstrapSettingsProvider>();
         services.TryAddSingleton<IDataProtectionCertificateSettingsProvider, ConfigurationDataProtectionCertificateSettingsProvider>();
         services.TryAddSingleton<IBootstrapStateProvider, AppSettingsBootstrapStateProvider>();
@@ -68,26 +96,45 @@ public sealed class SetupModule : AeroModuleBase
         services.TryAddScoped<IBootstrapCompletionWriter, BootstrapCompletionWriter>();
         services.TryAddScoped<IBootstrapPendingSetupRequestStore, BootstrapPendingSetupRequestStore>();
         services.TryAddScoped<ISetupBootstrapHandoffService, SetupBootstrapHandoffService>();
+        services.TryAddSingleton<SetupBootstrapHandoffGate>();
         services.TryAddSingleton<SetupPathAllowlist>();
+        services.TryAddSingleton(_ => new RuntimeBootstrapReadinessGate(runtimeMode));
         services.TryAddTransient<SetupGateMiddleware>();
+        services.TryAddTransient<RuntimeBootstrapReadinessMiddleware>();
         services.TryAddSingleton<ISecretManager>(sp => DataProtectionCertificateBootstrapper.CreateSecretManager(sp.GetService<IConfiguration>()));
-
-        services.AddTransient<IStartupFilter, SetupStatusStartupFilter>();
 
         if (runtimeMode)
         {
-            // These services depend on Identity and Marten, which are only available in runtime mode
-            services.TryAddScoped<ISetupStateStore, MartenSetupStateStore>();
+            // These services depend on Identity and AeroDB, which are only available in runtime mode
+            services.TryAddScoped<ISetupStateStore, AeroSetupStateStore>();
+            services.TryAddScoped<IRecoveryAdministratorAuthority, SetupRecoveryAdministratorAuthority>();
+            services.Replace(ServiceDescriptor.Scoped<IManagerAuthenticationModeResolver, ManagerAuthenticationModeResolver>());
             services.TryAddScoped<ISetupIdentityBootstrapper, SetupIdentityBootstrapper>();
+            services.AddHostedService<InitialAdminRoleRepairService>();
             services.TryAddScoped<ISetupCompletionService, SeedDatabaseService>();
             services.TryAddScoped<ITranslationImportService, TranslationImportService>();
             services.TryAddTransient<IRuntimeBootstrapInitializer, RuntimeBootstrapInitializer>();
-            services.AddTransient<IStartupFilter, TranslationImportStartupFilter>();
             services.AddAeroCaching(false);
         }
     }
 
-    public override async Task RunAsync(IServiceProvider sp)
+    /// <summary>Enables optimistic concurrency for the durable setup singleton.</summary>
+    public void Configure(StoreOptions opts)
+    {
+        var setupState = opts.Schema.For<SetupStateDocument>()
+            .TableName(Schemas.Tables.SetupState);
+        setupState.UseOptimisticConcurrency = true;
+    }
+
+    /// <inheritdoc />
+    public void Configure(IServiceProvider? services, StoreOptions opts) => Configure(opts);
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// This hook currently records discovered modules only while setup is incomplete; it
+    /// does not execute persistence or seeding.
+    /// </remarks>
+public override async Task RunAsync(IServiceProvider sp)
     {
         var log = sp.GetRequiredService<ILogger<SetupModule>>();
         var setupInitService = sp.GetRequiredService<ISetupInitializationService>();
@@ -112,9 +159,13 @@ public sealed class SetupModule : AeroModuleBase
 
 }
 
+/// <summary>
+/// Inserts routing and translation-import endpoint mapping into the runtime application pipeline.
+/// </summary>
 public sealed class TranslationImportStartupFilter : IStartupFilter
 {
-    public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)
+    /// <inheritdoc />
+public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)
         => app =>
         {
             app.UseRouting();

@@ -1,16 +1,23 @@
 using System.Text.Encodings.Web;
+using System.Collections.Immutable;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using Aero.Cms.Abstractions.Ai;
 using Aero.Cms.Abstractions.Actors;
-using Aero.Cms.Abstractions.Blocks;
-using Aero.Cms.Abstractions.Blocks.Layout;
-using Aero.Cms.Abstractions.Blocks.Serialization;
 using Aero.Cms.Abstractions.Enums;
 using Aero.Cms.Abstractions.Http;
 using Aero.Cms.Abstractions.Http.Clients;
+using Aero.Cms.Abstractions.Interfaces;
 using Aero.Cms.Abstractions.Models;
+using Aero.Cms.Abstractions.Pages.Composition;
+using Aero.Cms.Abstractions.Pages.Rendering;
 using Aero.Cms.Abstractions.Requests;
+using Aero.Cms.Html;
+using Aero.Cms.Modules.Pages.Rendering;
+using Aero.Cms.Core.Infrastructure;
 using Aero.Core.Http;
-using Aero.Cms.Web.Core.Blocks.Rendering;
+using Aero.Core.Railway;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Html;
 using Microsoft.AspNetCore.Mvc;
@@ -21,93 +28,132 @@ using GrainUpdateRequest = Aero.Cms.Abstractions.Requests.UpdatePageRequest;
 namespace Aero.Cms.Modules.Pages.Areas.Api.v1;
 
 /// <summary>
-/// Thin admin API for page management — delegates persistence and event sourcing
+/// Thin admin API for page management — delegates tracked-document persistence
 /// to <see cref="IAeroPageActor"/> (Orleans grain). Tree/navigation delegates to
 /// existing services (IPageTreeService, INavigationService).
 /// </summary>
+/// <remarks>
+/// Administrative and preview endpoints require the matching permission for the
+/// site selected in the manager context.
+/// </remarks>
 public static class PagesApi
 {
-    public static void MapPagesApi(this IEndpointRouteBuilder app)
+    /// <summary>
+    /// Maps page CRUD, translation, route-impact, publication, bulk deletion, and
+    /// HTML preview endpoints under the configured admin API prefix.
+    /// </summary>
+    /// <param name="app">The endpoint route builder to extend.</param>
+public static void MapPagesApi(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup($"/{HttpConstants.ApiPrefix}admin/pages")
-            .WithTags("Admin - Pages");
+            .WithTags("Admin - Pages")
+            .AddEndpointFilter<SelectedSiteScopeEndpointFilter>();
         
         group.MapGet("/", ListPages)
-            .WithName("ListPages");
+            .WithName("ListPages")
+            .RequireAuthorization("site:read");
         
         group.MapGet("/{id:long}", GetPageById)
-            .WithName("GetPageById");
+            .WithName("GetPageById")
+            .RequireAuthorization("site:read");
+
+        group.MapGet("/{id:long}/source", GetPageSource)
+            .WithName("GetPageSource")
+            .RequireAuthorization("site:update");
         
         group.MapGet("/slug/{*slug}", GetPageBySlug)
-            .WithName("GetPageBySlug");
+            .WithName("GetPageBySlug")
+            .RequireAuthorization("site:read");
         
         group.MapGet("/drafts/{id:long}", PreviewDraftPage)
-            .WithName("PreviewDraftPage");
+            .WithName("PreviewDraftPage")
+            .RequireAuthorization("site:read");
+
+        group.MapGet("/registered-fragments", ListRegisteredFragments)
+            .WithName("ListRegisteredPageFragments")
+            .RequireAuthorization("site:read");
+
+        group.MapGet("/renderers", ListPageRenderers)
+            .WithName("ListPageRenderers")
+            .RequireAuthorization("site:read");
         
         group.MapPost("/", CreatePage)
-            .WithName("CreatePage");
+            .WithName("CreatePage")
+            .RequireAuthorization("site:create");
 
         group.MapGet("/{id:long}/translations", ListPageTranslations)
-            .WithName("ListPageTranslations");
+            .WithName("ListPageTranslations")
+            .RequireAuthorization("site:read");
 
         group.MapPost("/{id:long}/translations", ForkPageToCulture)
-            .WithName("ForkPageToCulture");
+            .WithName("ForkPageToCulture")
+            .RequireAuthorization("site:create");
 
         group.MapPost("/{id:long}/ai-translate", TranslatePageWithAi)
-            .WithName("TranslatePageWithAi");
+            .WithName("TranslatePageWithAi")
+            .RequireAuthorization("site:update");
         
         group.MapPut("/{id:long}", UpdatePage)
-            .WithName("UpdatePage");
+            .WithName("UpdatePage")
+            .RequireAuthorization("site:update");
+
+        group.MapPost("/{id:long}/route-impact", GetRouteChangeImpact)
+            .WithName("GetPageRouteChangeImpact")
+            .RequireAuthorization("site:read");
         
         group.MapDelete("/{id:long}", DeletePage)
-            .WithName("DeletePage");
+            .WithName("DeletePage")
+            .RequireAuthorization("site:delete");
 
         group.MapDelete("/translation-groups/{translationGroupId:long}", DeleteTranslationGroup)
-            .WithName("DeletePageTranslationGroup");
+            .WithName("DeletePageTranslationGroup")
+            .RequireAuthorization("site:delete");
 
         group.MapPut("/translation-groups/{translationGroupId:long}/publish", PublishTranslationGroup)
-            .WithName("PublishPageTranslationGroup");
+            .WithName("PublishPageTranslationGroup")
+            .RequireAuthorization("site:update");
 
         group.MapPut("/translation-groups/{translationGroupId:long}/unpublish", UnpublishTranslationGroup)
-            .WithName("UnpublishPageTranslationGroup");
+            .WithName("UnpublishPageTranslationGroup")
+            .RequireAuthorization("site:update");
         
         group.MapDelete("/{id:long}/cascade", DeletePageCascade)
-            .WithName("DeletePageCascade");
+            .WithName("DeletePageCascade")
+            .RequireAuthorization("site:delete");
         
         group.MapPost("/delete-multiple", DeleteMultiplePages)
-            .WithName("DeleteMultiplePages");
+            .WithName("DeleteMultiplePages")
+            .RequireAuthorization("site:delete");
         
         group.MapPut("/{id:long}/publish", PublishPage)
-            .WithName("PublishPage");
+            .WithName("PublishPage")
+            .RequireAuthorization("site:update");
         
         group.MapPut("/{id:long}/unpublish", UnpublishPage)
-            .WithName("UnpublishPage");
-
-        // Draft endpoints — remain on IDocumentSession (lightweight, no grain needed)
-        group.MapGet("/{id:long}/draft", GetPageDraft)
-            .WithName("GetPageDraft");
-        
-        group.MapPut("/{id:long}/draft", SavePageDraft)
-            .WithName("SavePageDraft");
-        
-        group.MapDelete("/{id:long}/draft", DeletePageDraft)
-            .WithName("DeletePageDraft");
-
-        // Event sourcing — version history (moved to grain)
-        group.MapGet("/{id:long}/events", GetPageEvents)
-            .WithName("GetPageEvents");
+            .WithName("UnpublishPage")
+            .RequireAuthorization("site:update");
 
         // Preview endpoints (moved from Headless PreviewApi)
         app.MapGet($"/{HttpConstants.ApiPrefix}admin/preview/pages/{{id:long}}", PreviewPage)
             .WithName("PreviewPage")
-            .WithTags("Admin - Preview");
+            .WithTags("Admin - Preview")
+            .RequireAuthorization("site:read");
 
         app.MapPost($"/{HttpConstants.ApiPrefix}admin/preview/pages/render-fragment", PreviewPageFragment)
             .WithName("PreviewPageFragment")
-            .WithTags("Admin - Preview");
+            .WithTags("Admin - Preview")
+            .RequireAuthorization("site:update");
     }
 
     // ── Grain-backed handlers ─────────────────────────────────────────
+
+    private static IResult ListRegisteredFragments(
+        [FromServices] IPageRegisteredFragmentRegistry registry)
+        => TypedResults.Ok(registry.Descriptors);
+
+    private static IResult ListPageRenderers(
+        [FromServices] IPageRendererRegistry registry)
+        => TypedResults.Ok(registry.Descriptors);
 
     private static async Task<IResult> ListPages(
         [FromServices] IAeroPageActor pagesActor,
@@ -140,9 +186,10 @@ public static class PagesApi
     private static async Task<IResult> GetPageById(
         long id,
         [FromServices] IAeroPageActor pagesActor,
+        [FromServices] ISiteContext siteContext,
         CancellationToken ct)
     {
-        var result = await pagesActor.GetByIdAsync(id, ct);
+        var result = await pagesActor.GetByIdAsync(id, siteContext.SiteId, ct);
         return !string.IsNullOrWhiteSpace(result.error.Message)
             ? TypedResults.NotFound(result.error)
             : TypedResults.Ok(MapToDetail(result.data));
@@ -151,7 +198,7 @@ public static class PagesApi
     private static async Task<IResult> GetPageBySlug(
         string slug,
         [FromServices] IAeroPageActor pagesActor,
-        ISiteContext siteContext,
+        [FromServices] ISiteContext siteContext,
         CancellationToken ct)
     {
         var result = await pagesActor.GetBySlugAsync(siteContext.SiteId, slug, ct);
@@ -160,8 +207,29 @@ public static class PagesApi
             : TypedResults.Ok(MapToDetail(result.data));
     }
 
-    private static IResult PreviewDraftPage(long id, [FromQuery] long? previewVersion = null)
+    private static async Task<IResult> GetPageSource(
+        long id,
+        [FromServices] IAeroPageActor pagesActor,
+        [FromServices] ISiteContext siteContext,
+        CancellationToken ct)
     {
+        var source = await pagesActor.GetSourceAsync(id, siteContext.SiteId, ct);
+        return source is null
+            ? TypedResults.NotFound()
+            : TypedResults.Ok(source);
+    }
+
+    private static async Task<IResult> PreviewDraftPage(
+        long id,
+        [FromServices] IAeroPageActor pagesActor,
+        [FromServices] ISiteContext siteContext,
+        [FromQuery] long? previewVersion = null,
+        CancellationToken ct = default)
+    {
+        var result = await pagesActor.GetByIdAsync(id, siteContext.SiteId, ct);
+        if (!string.IsNullOrWhiteSpace(result.error.Message))
+            return TypedResults.NotFound(result.error);
+
         var url = previewVersion is { } version
             ? $"/_cms/preview/pages/drafts/{id}?previewVersion={version}"
             : $"/_cms/preview/pages/drafts/{id}";
@@ -172,14 +240,34 @@ public static class PagesApi
         [FromBody] Aero.Cms.Abstractions.Http.Clients.CreatePageRequest request,
         [FromServices] IAeroPageActor pagesActor,
         [FromServices] ILoggerFactory loggerFactory,
-        ISiteContext siteContext,
+        [FromServices] ISiteContext siteContext,
+        [FromServices] IPageRendererRegistry rendererRegistry,
         CancellationToken ct)
     {
         var logger = loggerFactory.CreateLogger(typeof(PagesApi));
         try
         {
-            var blocksJson = SerializeEditorBlocks(request.EditorBlocks);
-            var layoutsJson = SerializeLayoutRegions(request.LayoutRegions);
+            var normalizedRendererId = PageRendererIds.NormalizeOrDefault(request.RendererId);
+            if (rendererRegistry.Resolve(normalizedRendererId) is Result<IPageRenderer>.Failure rendererFailure)
+            {
+                return TypedResults.BadRequest(new ProblemDetails
+                {
+                    Title = "Invalid page renderer",
+                    Detail = rendererFailure.Error.ToString(),
+                    Status = StatusCodes.Status400BadRequest
+                });
+            }
+
+            if (request.ParentId is > 0)
+            {
+                var parent = await pagesActor.GetByIdAsync(
+                    request.ParentId.Value,
+                    siteContext.SiteId,
+                    ct);
+                if (!string.IsNullOrWhiteSpace(parent.error.Message))
+                    return TypedResults.NotFound(parent.error);
+            }
+
             var grainRequest = new GrainCreateRequest(
                 request.Title,
                 request.Slug,
@@ -188,17 +276,24 @@ public static class PagesApi
                 request.SeoDescription,
                 request.PublicationState,
                 request.ParentId,
-                null, // LayoutRegions — stripped for Orleans (transported via JSON string)
                 request.ShowInNavMenu,
                 request.ShowHeaderNavigation,
                 request.HideFooter,
                 request.ShowChatAgent,
-                null, // EditorBlocks — stripped for Orleans (transported via JSON string)
                 siteContext.SiteId,
-                EditorBlocksJson: blocksJson,
-                LayoutRegionsJson: layoutsJson);
+                DraftContentJson: SerializeDraftContent(request.DraftContent),
+                DraftCompositionJson: SerializeDraftComposition(request.DraftComposition),
+                RendererId: normalizedRendererId,
+                DraftSource: request.DraftSource,
+                IncludeInSearch: request.IncludeInSearch,
+                IncludeInPublicAi: request.IncludeInPublicAi,
+                RouteTemplate: request.RouteTemplate);
 
-            var result = await pagesActor.CreateAsync(grainRequest, ct);
+            var result = await pagesActor.CreateAsync(
+                grainRequest,
+                siteContext.TenantId,
+                siteContext.SiteId,
+                ct);
             return !string.IsNullOrWhiteSpace(result.error.Message)
                 ? TypedResults.BadRequest(new ProblemDetails
                 {
@@ -220,13 +315,24 @@ public static class PagesApi
         [FromBody] Aero.Cms.Abstractions.Http.Clients.UpdatePageRequest request,
         [FromServices] IAeroPageActor pagesActor,
         [FromServices] ILoggerFactory loggerFactory,
+        [FromServices] ISiteContext siteContext,
+        [FromServices] IPageRendererRegistry rendererRegistry,
         CancellationToken ct)
     {
         var logger = loggerFactory.CreateLogger(typeof(PagesApi));
         try
         {
-            var blocksJson = SerializeEditorBlocks(request.EditorBlocks);
-            var layoutsJson = SerializeLayoutRegions(request.LayoutRegions);
+            var normalizedRendererId = PageRendererIds.NormalizeOrDefault(request.RendererId);
+            if (rendererRegistry.Resolve(normalizedRendererId) is Result<IPageRenderer>.Failure rendererFailure)
+            {
+                return TypedResults.BadRequest(new ProblemDetails
+                {
+                    Title = "Invalid page renderer",
+                    Detail = rendererFailure.Error.ToString(),
+                    Status = StatusCodes.Status400BadRequest
+                });
+            }
+
             var grainRequest = new GrainUpdateRequest(
                 id,
                 request.Title,
@@ -236,16 +342,49 @@ public static class PagesApi
                 request.SeoDescription,
                 request.PublicationState,
                 request.ParentId,
-                null, // LayoutRegions — stripped for Orleans (transported via JSON string)
                 request.ShowInNavMenu,
                 request.ShowHeaderNavigation,
                 request.HideFooter,
                 request.ShowChatAgent,
-                null, // EditorBlocks — stripped for Orleans (transported via JSON string)
-                EditorBlocksJson: blocksJson,
-                LayoutRegionsJson: layoutsJson);
+                DraftContentJson: SerializeDraftContent(request.DraftContent),
+                PreviousPathBehavior: request.PreviousPathBehavior,
+                DraftCompositionJson: SerializeDraftComposition(request.DraftComposition),
+                RendererId: normalizedRendererId,
+                DraftSource: request.DraftSource,
+                IncludeInSearch: request.IncludeInSearch,
+                IncludeInPublicAi: request.IncludeInPublicAi,
+                RouteTemplate: request.RouteTemplate);
 
-            var result = await pagesActor.UpdateAsync(grainRequest, ct);
+            var existing = await pagesActor.GetByIdAsync(id, siteContext.SiteId, ct);
+            if (!string.IsNullOrWhiteSpace(existing.error.Message))
+                return TypedResults.NotFound(existing.error);
+
+            var existingRendererId = PageRendererIds.NormalizeOrDefault(existing.data.RendererId);
+            if (!string.Equals(existingRendererId, normalizedRendererId, StringComparison.Ordinal))
+            {
+                return TypedResults.Conflict(new ProblemDetails
+                {
+                    Title = "Page renderer conversion is required",
+                    Detail = "Changing an existing page renderer requires an explicit conversion workflow.",
+                    Status = StatusCodes.Status409Conflict
+                });
+            }
+
+            if (request.ParentId is > 0)
+            {
+                var parent = await pagesActor.GetByIdAsync(
+                    request.ParentId.Value,
+                    siteContext.SiteId,
+                    ct);
+                if (!string.IsNullOrWhiteSpace(parent.error.Message))
+                    return TypedResults.NotFound(parent.error);
+            }
+
+            var result = await pagesActor.UpdateAsync(
+                grainRequest,
+                siteContext.TenantId,
+                siteContext.SiteId,
+                ct);
             return !string.IsNullOrWhiteSpace(result.error.Message)
                 ? TypedResults.BadRequest(new ProblemDetails
                 {
@@ -262,16 +401,48 @@ public static class PagesApi
         }
     }
 
+    private static async Task<IResult> GetRouteChangeImpact(
+        long id,
+        [FromBody] PageRouteChangeRequest request,
+        [FromServices] IAeroPageActor pagesActor,
+        [FromServices] ISiteContext siteContext,
+        CancellationToken ct)
+    {
+        var existing = await pagesActor.GetByIdAsync(id, siteContext.SiteId, ct);
+        if (!string.IsNullOrWhiteSpace(existing.error.Message))
+            return TypedResults.NotFound(existing.error);
+
+        var impact = await pagesActor.GetRouteChangeImpactAsync(
+            id,
+            siteContext.SiteId,
+            request.Slug,
+            request.ParentId,
+            ct);
+        return string.IsNullOrWhiteSpace(impact.ErrorMessage)
+            ? TypedResults.Ok(impact)
+            : TypedResults.BadRequest(new ProblemDetails
+            {
+                Title = "Failed to calculate page route impact",
+                Detail = impact.ErrorMessage,
+                Status = StatusCodes.Status400BadRequest
+            });
+    }
+
     private static async Task<IResult> ListPageTranslations(
         long id,
         [FromServices] IAeroPageActor pagesActor,
         [FromServices] ILoggerFactory loggerFactory,
+        [FromServices] ISiteContext siteContext,
         CancellationToken ct)
     {
         var logger = loggerFactory.CreateLogger(typeof(PagesApi));
         try
         {
-            var variants = await pagesActor.ListCultureVariantsAsync(id, ct);
+            var existing = await pagesActor.GetByIdAsync(id, siteContext.SiteId, ct);
+            if (!string.IsNullOrWhiteSpace(existing.error.Message))
+                return TypedResults.NotFound(existing.error);
+
+            var variants = await pagesActor.ListCultureVariantsAsync(id, siteContext.SiteId, ct);
             return TypedResults.Ok(variants.Select(MapToDetail).ToList());
         }
         catch (Exception ex)
@@ -286,12 +457,22 @@ public static class PagesApi
         [FromBody] ForkPageCultureRequest request,
         [FromServices] IAeroPageActor pagesActor,
         [FromServices] ILoggerFactory loggerFactory,
+        [FromServices] ISiteContext siteContext,
         CancellationToken ct)
     {
         var logger = loggerFactory.CreateLogger(typeof(PagesApi));
         try
         {
-            var result = await pagesActor.ForkPageForCultureAsync(id, request.Culture, request.Slug, ct);
+            var existing = await pagesActor.GetByIdAsync(id, siteContext.SiteId, ct);
+            if (!string.IsNullOrWhiteSpace(existing.error.Message))
+                return TypedResults.NotFound(existing.error);
+
+            var result = await pagesActor.ForkPageForCultureAsync(
+                id,
+                siteContext.SiteId,
+                request.Culture,
+                request.Slug,
+                ct);
             return !string.IsNullOrWhiteSpace(result.error.Message)
                 ? TypedResults.BadRequest(new ProblemDetails
                 {
@@ -408,9 +589,10 @@ public static class PagesApi
     private static async Task<IResult> DeletePage(
         long id,
         [FromServices] IAeroPageActor pagesActor,
+        [FromServices] ISiteContext siteContext,
         CancellationToken ct)
     {
-        var result = await pagesActor.DeleteAsync(new DeletePageRequest(id), ct);
+        var result = await pagesActor.DeleteAsync(new DeletePageRequest(id), siteContext.SiteId, ct);
         return !string.IsNullOrWhiteSpace(result.error.Message)
             ? TypedResults.NotFound(result.error)
             : TypedResults.Ok(true);
@@ -425,6 +607,13 @@ public static class PagesApi
         return result switch
         {
             Result<int, AeroError>.Ok ok => TypedResults.Ok(new DeleteMultipleResult(ok.Value)),
+            Result<int, AeroError>.Failure { Error: AeroError.NotFound } =>
+                TypedResults.NotFound(new ProblemDetails
+                {
+                    Title = "Page translation group not found",
+                    Detail = "The requested translation group was not found.",
+                    Status = StatusCodes.Status404NotFound
+                }),
             Result<int, AeroError>.Failure failure => TypedResults.BadRequest(new ProblemDetails
             {
                 Title = "Failed to delete translation group",
@@ -435,16 +624,60 @@ public static class PagesApi
         };
     }
 
-    private static Task<IResult> PublishTranslationGroup(
+    private static async Task<IResult> PublishTranslationGroup(
         long translationGroupId,
         [FromServices] IPageContentService pageService,
+        [FromServices] IPagePublishingWorkflowService publishingWorkflow,
+        [FromServices] ISiteContext siteContext,
         CancellationToken ct)
     {
-        return SetPageTranslationGroupPublicationStateAsync(
-            translationGroupId,
-            ContentPublicationState.Published,
-            pageService,
+        var variantsResult = await pageService.ListCultureVariantsAsync(translationGroupId, ct);
+        if (variantsResult is Result<IReadOnlyList<PageDocument>, AeroError>.Failure variantsFailure)
+        {
+            return TypedResults.BadRequest(new ProblemDetails
+            {
+                Title = "Failed to load page translations",
+                Detail = variantsFailure.Error.ToString(),
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        var variants = variantsResult is Result<IReadOnlyList<PageDocument>, AeroError>.Ok ok
+            ? ok.Value
+            : [];
+
+        if (variants.Count == 0)
+        {
+            return TypedResults.NotFound(new ProblemDetails
+            {
+                Title = "No page translations found",
+                Detail = $"No translated pages were found for translation group '{translationGroupId}'.",
+                Status = StatusCodes.Status404NotFound
+            });
+        }
+
+        var publishResult = await publishingWorkflow.PublishBatchAsync(
+            variants.Select(page => page.Id).ToArray(),
+            siteContext.SiteId,
             ct);
+        if (publishResult is Result<bool, AeroError>.Failure publishFailure)
+        {
+            return TypedResults.BadRequest(new ProblemDetails
+            {
+                Title = "Failed to publish page translations",
+                Detail = publishFailure.Error.ToString(),
+                Status = StatusCodes.Status400BadRequest
+            });
+        }
+
+        var items = variants
+            .Select(page => new PublicationBulkItem(
+                page.Id,
+                page.Culture,
+                page.Title,
+                Published: true))
+            .ToList();
+        return TypedResults.Ok(new PublicationBulkResult(items.Count, items));
     }
 
     private static Task<IResult> UnpublishTranslationGroup(
@@ -462,33 +695,58 @@ public static class PagesApi
     private static async Task<IResult> DeletePageCascade(
         long id,
         [FromServices] IAeroPageActor pagesActor,
+        [FromServices] ISiteContext siteContext,
         CancellationToken ct)
     {
-        var result = await pagesActor.DeleteAsync(new DeletePageRequest(id), ct);
-        return !string.IsNullOrWhiteSpace(result.error.Message)
-            ? TypedResults.NotFound(result.error)
+        var existing = await pagesActor.GetByIdAsync(id, siteContext.SiteId, ct);
+        if (!string.IsNullOrWhiteSpace(existing.error.Message))
+            return TypedResults.NotFound(existing.error);
+
+        var result = await pagesActor.DeleteMultipleAsync([id], siteContext.SiteId, true, ct);
+        if (result.NotFound)
+            return TypedResults.NotFound(new { error = $"Page with id '{id}' not found." });
+        if (!string.IsNullOrWhiteSpace(result.Error))
+            return TypedResults.Problem(result.Error);
+
+        return result.Deleted == 0
+            ? TypedResults.NotFound(new { error = $"Page with id '{id}' not found." })
             : TypedResults.Ok(true);
     }
 
     private static async Task<IResult> DeleteMultiplePages(
         [FromBody] DeleteMultiplePagesRequest request,
         [FromServices] IAeroPageActor pagesActor,
+        [FromServices] ISiteContext siteContext,
         CancellationToken ct)
     {
-        var count = await pagesActor.DeleteMultipleAsync(request.Ids.ToArray(), request.DeleteDescendants, ct);
-        return TypedResults.Ok(new { deleted = count });
+        var result = await pagesActor.DeleteMultipleAsync(
+            request.Ids.ToArray(),
+            siteContext.SiteId,
+            request.DeleteDescendants,
+            ct);
+        if (result.NotFound)
+            return TypedResults.NotFound(new { error = "One or more pages were not found." });
+        if (!string.IsNullOrWhiteSpace(result.Error))
+            return TypedResults.Problem(result.Error);
+
+        return TypedResults.Ok(new { deleted = result.Deleted });
     }
 
     private static async Task<IResult> PublishPage(
         long id,
         [FromServices] IAeroPageActor pagesActor,
         [FromServices] ILoggerFactory loggerFactory,
+        [FromServices] ISiteContext siteContext,
         CancellationToken ct)
     {
         var logger = loggerFactory.CreateLogger(typeof(PagesApi));
         try
         {
-            var result = await pagesActor.PublishAsync(id, ct);
+            var result = await pagesActor.PublishAsync(
+                id,
+                siteContext.TenantId,
+                siteContext.SiteId,
+                ct);
             return !string.IsNullOrWhiteSpace(result.error.Message)
                 ? TypedResults.NotFound(result.error)
                 : TypedResults.Ok(MapToDetail(result.data));
@@ -504,12 +762,13 @@ public static class PagesApi
         long id,
         [FromServices] IAeroPageActor pagesActor,
         [FromServices] ILoggerFactory loggerFactory,
+        [FromServices] ISiteContext siteContext,
         CancellationToken ct)
     {
         var logger = loggerFactory.CreateLogger(typeof(PagesApi));
         try
         {
-            var result = await pagesActor.UnpublishAsync(id, ct);
+            var result = await pagesActor.UnpublishAsync(id, siteContext.SiteId, ct);
             return !string.IsNullOrWhiteSpace(result.error.Message)
                 ? TypedResults.NotFound(result.error)
                 : TypedResults.Ok(MapToDetail(result.data));
@@ -584,104 +843,13 @@ public static class PagesApi
         return TypedResults.Ok(new PublicationBulkResult(items.Count, items));
     }
 
-    // ── Draft handlers (lightweight, stay on session) ─────────────────
-
-    private static async Task<IResult> GetPageDraft(
-        long id, IQuerySession querySession)
-    {
-        var draft = await querySession.Query<PageDraft>()
-            .FirstOrDefaultAsync(d => d.PageId == id);
-        return TypedResults.Ok(draft);
-    }
-
-    private static async Task<IResult> SavePageDraft(
-        long id,
-        PageDraftRequest request,
-        IDocumentSession session,
-        IQuerySession querySession)
-    {
-        var page = await querySession.LoadAsync<PageDocument>(id);
-        if (page is null) return TypedResults.NotFound();
-
-        var existing = await querySession.Query<PageDraft>()
-            .FirstOrDefaultAsync(d => d.PageId == id);
-
-        if (existing is not null)
-        {
-            existing.Title = request.Title;
-            existing.Slug = request.Slug;
-            existing.Summary = request.Summary;
-            existing.Blocks = request.Blocks ?? [];
-            existing.DraftedAt = DateTimeOffset.UtcNow;
-            session.Store(existing);
-        }
-        else
-        {
-            var draft = new PageDraft
-            {
-                Id = Snowflake.NewId(),
-                SiteId = page.SiteId,
-                PageId = id,
-                Title = request.Title,
-                Slug = request.Slug,
-                Summary = request.Summary,
-                Blocks = request.Blocks ?? [],
-                DraftedAt = DateTimeOffset.UtcNow
-            };
-            session.Store(draft);
-        }
-
-        await session.SaveChangesAsync();
-        return TypedResults.Ok();
-    }
-
-    private static async Task<IResult> DeletePageDraft(
-        long id,
-        IDocumentSession session,
-        IQuerySession querySession)
-    {
-        var existing = await querySession.Query<PageDraft>()
-            .FirstOrDefaultAsync(d => d.PageId == id);
-        if (existing is not null)
-        {
-            session.Delete(existing);
-            await session.SaveChangesAsync();
-        }
-        return TypedResults.NoContent();
-    }
-
-    // ── Event sourcing — version history (grain-backed) ───────────────
-
-    private static async Task<IResult> GetPageEvents(
-        long id,
-        [FromServices] IAeroPageActor pagesActor,
-        [FromServices] ILoggerFactory loggerFactory,
-        CancellationToken ct)
-    {
-        var logger = loggerFactory.CreateLogger(typeof(PagesApi));
-        try
-        {
-            var events = await pagesActor.GetEventHistoryAsync(id, ct);
-            if (events.Count == 0)
-                return TypedResults.NotFound(new { error = $"Page with id '{id}' not found." });
-
-            return TypedResults.Ok(events);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Error fetching event history for page {PageId}", id);
-            return TypedResults.Problem(ex.Message, statusCode: 500);
-        }
-    }
-
     // ── Mapping helpers ────────────────────────────────────────────────
 
     private static PageDetail MapToDetail(PageViewModel vm)
     {
-        var blocks = DeserializeEditorBlockList(vm.EditorBlocksJson);
-
         return new PageDetail(
             vm.Id,
+            vm.SiteId,
             vm.Title ?? "",
             vm.Slug ?? "",
             vm.Summary,
@@ -691,23 +859,32 @@ public static class PagesApi
             (vm.ModifiedOn ?? vm.CreatedOn).DateTime,
             vm.PublishedOn?.DateTime,
             vm.PublicationState,
-            blocks?.Count ?? 0,
+            0,
             vm.ShowInNavMenu,
             vm.ShowHeaderNavigation,
             vm.HideFooter,
             vm.ShowChatAgent,
-            blocks,
             vm.ParentId,
             vm.Path ?? "",
             vm.Depth,
             vm.Culture,
-            vm.TranslationGroupId
+            vm.TranslationGroupId,
+            DeserializeDraftContent(vm.DraftContentJson),
+            DeserializeDraftContent(vm.PublishedContentJson),
+            DeserializeDraftComposition(vm.DraftCompositionJson),
+            DeserializeDraftComposition(vm.PublishedCompositionJson),
+            vm.RendererId,
+            vm.HasUnpublishedChanges,
+            vm.IncludeInSearch,
+            vm.IncludeInPublicAi,
+            vm.RouteTemplate
         );
     }
 
     private static PageDetail MapToDetail(PageDocument document)
         => new(
             document.Id,
+            document.SiteId,
             document.Title ?? "",
             document.Slug ?? "",
             document.Summary,
@@ -717,17 +894,46 @@ public static class PagesApi
             (document.ModifiedOn ?? document.CreatedOn).DateTime,
             document.PublishedOn?.DateTime,
             document.PublicationState,
-            document.Blocks?.Count ?? 0,
+            0,
             document.ShowInNavMenu,
             document.ShowHeaderNavigation,
             document.HideFooter,
             document.ShowChatAgent,
-            document.Blocks,
             document.ParentId,
             document.Path ?? "",
             document.Depth,
             document.Culture,
-            document.TranslationGroupId);
+            document.TranslationGroupId,
+            document.DraftContent,
+            document.PublishedContent,
+            document.DraftComposition,
+            document.PublishedComposition,
+            PageRendererIds.NormalizeOrDefault(document.RendererId),
+            document.HasUnpublishedChanges,
+            document.IncludeInSearch,
+            document.IncludeInPublicAi,
+            document.DraftRouteTemplate);
+
+    private static string? SerializeDraftContent(HtmlPageContent? content) => content is null
+        ? null
+        : System.Text.Json.JsonSerializer.Serialize(content, HtmlJsonContext.Default.HtmlPageContent);
+
+    private static HtmlPageContent? DeserializeDraftContent(string? json) => string.IsNullOrWhiteSpace(json)
+        ? null
+        : System.Text.Json.JsonSerializer.Deserialize(json, HtmlJsonContext.Default.HtmlPageContent);
+
+    private static string? SerializeDraftComposition(PageCompositionDocument? composition) => composition is null
+        ? null
+        : System.Text.Json.JsonSerializer.Serialize(
+            composition,
+            PageCompositionJsonContext.Default.PageCompositionDocument);
+
+    private static PageCompositionDocument? DeserializeDraftComposition(string? json) =>
+        string.IsNullOrWhiteSpace(json)
+            ? null
+            : System.Text.Json.JsonSerializer.Deserialize(
+                json,
+                PageCompositionJsonContext.Default.PageCompositionDocument);
 
     private static IReadOnlySet<string> GetSupportedCultures(SitesModel? site)
     {
@@ -776,11 +982,6 @@ public static class PagesApi
         AddOptionalField(fields, "summary", ContentFieldHint.Excerpt, source.Summary);
         AddOptionalField(fields, "seoTitle", ContentFieldHint.SeoTitle, source.SeoTitle);
         AddOptionalField(fields, "seoDescription", ContentFieldHint.SeoDescription, source.SeoDescription);
-
-        for (var i = 0; i < source.Blocks.Count; i++)
-        {
-            AddBlockFields(fields, $"blocks.{i}", source.Blocks[i]);
-        }
 
         return fields;
     }
@@ -840,197 +1041,7 @@ public static class PagesApi
         target.Summary = GetTranslated(response, "summary", target.Summary);
         target.SeoTitle = GetTranslated(response, "seoTitle", target.SeoTitle);
         target.SeoDescription = GetTranslated(response, "seoDescription", target.SeoDescription);
-
-        for (var i = 0; i < target.Blocks.Count; i++)
-        {
-            ApplyBlockFields(target.Blocks[i], $"blocks.{i}", response);
-        }
     }
-
-    private static void AddBlockFields(List<TranslateDocumentField> fields, string prefix, EditorBlock block)
-    {
-        AddOptionalField(fields, $"{prefix}.title", ContentFieldHint.Title, block.Title);
-        AddOptionalField(fields, $"{prefix}.mainText", ContentFieldHint.BlockText, block.MainText);
-        AddOptionalField(fields, $"{prefix}.subText", ContentFieldHint.BlockText, block.SubText);
-        AddOptionalField(fields, $"{prefix}.ctaText", ContentFieldHint.Label, block.CtaText);
-        AddOptionalField(fields, $"{prefix}.ctaText2", ContentFieldHint.Label, block.CtaText2);
-        AddOptionalField(fields, $"{prefix}.eyebrow", ContentFieldHint.BlockText, block.Eyebrow);
-        AddOptionalField(fields, $"{prefix}.highlight", ContentFieldHint.BlockText, block.Highlight);
-        AddOptionalField(fields, $"{prefix}.alternativeLinkText", ContentFieldHint.Label, block.AlternativeLinkText);
-        AddOptionalField(fields, $"{prefix}.sectionTitle", ContentFieldHint.Title, block.SectionTitle);
-        AddOptionalField(fields, $"{prefix}.pageTitle", ContentFieldHint.Title, block.PageTitle);
-        AddOptionalField(fields, $"{prefix}.description", ContentFieldHint.BlockText, block.Description);
-        AddOptionalField(fields, $"{prefix}.pageDescription", ContentFieldHint.BlockText, block.PageDescription);
-        AddOptionalField(fields, $"{prefix}.content", GetContentHint(block), block.Content);
-        AddOptionalField(fields, $"{prefix}.author", ContentFieldHint.BlockText, block.Author);
-        AddOptionalField(fields, $"{prefix}.alt", ContentFieldHint.AltText, block.Alt);
-        AddOptionalField(fields, $"{prefix}.caption", ContentFieldHint.BlockCaption, block.Caption);
-
-        for (var i = 0; i < block.TrustMarkers.Count; i++)
-        {
-            AddOptionalField(fields, $"{prefix}.trustMarkers.{i}", ContentFieldHint.BlockText, block.TrustMarkers[i]);
-        }
-
-        for (var i = 0; i < block.EditorColumns.Count; i++)
-        {
-            var column = block.EditorColumns[i];
-            for (var j = 0; j < column.Blocks.Count; j++)
-            {
-                AddOptionalField(fields, $"{prefix}.editorColumns.{i}.blocks.{j}.content", ContentFieldHint.BlockText, column.Blocks[j].Content);
-                AddOptionalField(fields, $"{prefix}.editorColumns.{i}.blocks.{j}.text", ContentFieldHint.BlockText, column.Blocks[j].Text);
-                AddOptionalField(fields, $"{prefix}.editorColumns.{i}.blocks.{j}.alt", ContentFieldHint.AltText, column.Blocks[j].Alt);
-            }
-        }
-
-        for (var i = 0; i < block.GalleryImages.Count; i++)
-        {
-            AddOptionalField(fields, $"{prefix}.galleryImages.{i}.alt", ContentFieldHint.AltText, block.GalleryImages[i].Alt);
-        }
-
-        for (var i = 0; i < block.FeatureItems.Count; i++)
-        {
-            AddOptionalField(fields, $"{prefix}.featureItems.{i}.title", ContentFieldHint.Title, block.FeatureItems[i].Title);
-            AddOptionalField(fields, $"{prefix}.featureItems.{i}.description", ContentFieldHint.BlockText, block.FeatureItems[i].Description);
-        }
-
-        for (var i = 0; i < block.PricingPlans.Count; i++)
-        {
-            AddOptionalField(fields, $"{prefix}.pricingPlans.{i}.name", ContentFieldHint.Title, block.PricingPlans[i].Name);
-            AddOptionalField(fields, $"{prefix}.pricingPlans.{i}.description", ContentFieldHint.BlockText, block.PricingPlans[i].Description);
-            AddOptionalField(fields, $"{prefix}.pricingPlans.{i}.ctaText", ContentFieldHint.Label, block.PricingPlans[i].CtaText);
-
-            for (var j = 0; j < block.PricingPlans[i].Features.Count; j++)
-            {
-                AddOptionalField(fields, $"{prefix}.pricingPlans.{i}.features.{j}", ContentFieldHint.BlockText, block.PricingPlans[i].Features[j]);
-            }
-        }
-
-        for (var i = 0; i < block.TeamMembers.Count; i++)
-        {
-            AddOptionalField(fields, $"{prefix}.teamMembers.{i}.role", ContentFieldHint.BlockText, block.TeamMembers[i].Role);
-            AddOptionalField(fields, $"{prefix}.teamMembers.{i}.description", ContentFieldHint.BlockText, block.TeamMembers[i].Description);
-        }
-
-        for (var i = 0; i < block.Testimonials.Count; i++)
-        {
-            AddOptionalField(fields, $"{prefix}.testimonials.{i}.authorRole", ContentFieldHint.BlockText, block.Testimonials[i].AuthorRole);
-            AddOptionalField(fields, $"{prefix}.testimonials.{i}.content", ContentFieldHint.BlockText, block.Testimonials[i].Content);
-        }
-
-        for (var i = 0; i < block.FaqItems.Count; i++)
-        {
-            AddOptionalField(fields, $"{prefix}.faqItems.{i}.question", ContentFieldHint.Title, block.FaqItems[i].Question);
-            AddOptionalField(fields, $"{prefix}.faqItems.{i}.answer", ContentFieldHint.BlockText, block.FaqItems[i].Answer);
-        }
-
-        for (var i = 0; i < block.PortfolioItems.Count; i++)
-        {
-            AddOptionalField(fields, $"{prefix}.portfolioItems.{i}.projectTitle", ContentFieldHint.Title, block.PortfolioItems[i].ProjectTitle);
-            AddOptionalField(fields, $"{prefix}.portfolioItems.{i}.projectCategory", ContentFieldHint.BlockText, block.PortfolioItems[i].ProjectCategory);
-            AddOptionalField(fields, $"{prefix}.portfolioItems.{i}.projectDescription", ContentFieldHint.BlockText, block.PortfolioItems[i].ProjectDescription);
-        }
-
-        for (var i = 0; i < block.ContactDetails.Count; i++)
-        {
-            AddOptionalField(fields, $"{prefix}.contactDetails.{i}.label", ContentFieldHint.BlockText, block.ContactDetails[i].Label);
-            AddOptionalField(fields, $"{prefix}.contactDetails.{i}.value", ContentFieldHint.BlockText, block.ContactDetails[i].Value);
-        }
-    }
-
-    private static void ApplyBlockFields(EditorBlock block, string prefix, TranslateDocumentResponse response)
-    {
-        block.Title = GetTranslated(response, $"{prefix}.title", block.Title);
-        block.MainText = GetTranslated(response, $"{prefix}.mainText", block.MainText);
-        block.SubText = GetTranslated(response, $"{prefix}.subText", block.SubText);
-        block.CtaText = GetTranslated(response, $"{prefix}.ctaText", block.CtaText);
-        block.CtaText2 = GetTranslated(response, $"{prefix}.ctaText2", block.CtaText2);
-        block.Eyebrow = GetTranslated(response, $"{prefix}.eyebrow", block.Eyebrow);
-        block.Highlight = GetTranslated(response, $"{prefix}.highlight", block.Highlight);
-        block.AlternativeLinkText = GetTranslated(response, $"{prefix}.alternativeLinkText", block.AlternativeLinkText);
-        block.SectionTitle = GetTranslated(response, $"{prefix}.sectionTitle", block.SectionTitle);
-        block.PageTitle = GetTranslated(response, $"{prefix}.pageTitle", block.PageTitle);
-        block.Description = GetTranslated(response, $"{prefix}.description", block.Description);
-        block.PageDescription = GetTranslated(response, $"{prefix}.pageDescription", block.PageDescription);
-        block.Content = GetTranslated(response, $"{prefix}.content", block.Content);
-        block.Author = GetTranslated(response, $"{prefix}.author", block.Author);
-        block.Alt = GetTranslated(response, $"{prefix}.alt", block.Alt);
-        block.Caption = GetTranslated(response, $"{prefix}.caption", block.Caption);
-
-        for (var i = 0; i < block.TrustMarkers.Count; i++)
-        {
-            block.TrustMarkers[i] = GetTranslated(response, $"{prefix}.trustMarkers.{i}", block.TrustMarkers[i]);
-        }
-
-        for (var i = 0; i < block.EditorColumns.Count; i++)
-        {
-            var column = block.EditorColumns[i];
-            for (var j = 0; j < column.Blocks.Count; j++)
-            {
-                column.Blocks[j].Content = GetTranslated(response, $"{prefix}.editorColumns.{i}.blocks.{j}.content", column.Blocks[j].Content);
-                column.Blocks[j].Text = GetTranslated(response, $"{prefix}.editorColumns.{i}.blocks.{j}.text", column.Blocks[j].Text);
-                column.Blocks[j].Alt = GetTranslated(response, $"{prefix}.editorColumns.{i}.blocks.{j}.alt", column.Blocks[j].Alt);
-            }
-        }
-
-        for (var i = 0; i < block.GalleryImages.Count; i++)
-        {
-            block.GalleryImages[i].Alt = GetTranslated(response, $"{prefix}.galleryImages.{i}.alt", block.GalleryImages[i].Alt);
-        }
-
-        for (var i = 0; i < block.FeatureItems.Count; i++)
-        {
-            block.FeatureItems[i].Title = GetTranslated(response, $"{prefix}.featureItems.{i}.title", block.FeatureItems[i].Title);
-            block.FeatureItems[i].Description = GetTranslated(response, $"{prefix}.featureItems.{i}.description", block.FeatureItems[i].Description);
-        }
-
-        for (var i = 0; i < block.PricingPlans.Count; i++)
-        {
-            block.PricingPlans[i].Name = GetTranslated(response, $"{prefix}.pricingPlans.{i}.name", block.PricingPlans[i].Name);
-            block.PricingPlans[i].Description = GetTranslated(response, $"{prefix}.pricingPlans.{i}.description", block.PricingPlans[i].Description);
-            block.PricingPlans[i].CtaText = GetTranslated(response, $"{prefix}.pricingPlans.{i}.ctaText", block.PricingPlans[i].CtaText);
-
-            for (var j = 0; j < block.PricingPlans[i].Features.Count; j++)
-            {
-                block.PricingPlans[i].Features[j] = GetTranslated(response, $"{prefix}.pricingPlans.{i}.features.{j}", block.PricingPlans[i].Features[j]);
-            }
-        }
-
-        for (var i = 0; i < block.TeamMembers.Count; i++)
-        {
-            block.TeamMembers[i].Role = GetTranslated(response, $"{prefix}.teamMembers.{i}.role", block.TeamMembers[i].Role);
-            block.TeamMembers[i].Description = GetTranslated(response, $"{prefix}.teamMembers.{i}.description", block.TeamMembers[i].Description);
-        }
-
-        for (var i = 0; i < block.Testimonials.Count; i++)
-        {
-            block.Testimonials[i].AuthorRole = GetTranslated(response, $"{prefix}.testimonials.{i}.authorRole", block.Testimonials[i].AuthorRole);
-            block.Testimonials[i].Content = GetTranslated(response, $"{prefix}.testimonials.{i}.content", block.Testimonials[i].Content);
-        }
-
-        for (var i = 0; i < block.FaqItems.Count; i++)
-        {
-            block.FaqItems[i].Question = GetTranslated(response, $"{prefix}.faqItems.{i}.question", block.FaqItems[i].Question);
-            block.FaqItems[i].Answer = GetTranslated(response, $"{prefix}.faqItems.{i}.answer", block.FaqItems[i].Answer);
-        }
-
-        for (var i = 0; i < block.PortfolioItems.Count; i++)
-        {
-            block.PortfolioItems[i].ProjectTitle = GetTranslated(response, $"{prefix}.portfolioItems.{i}.projectTitle", block.PortfolioItems[i].ProjectTitle);
-            block.PortfolioItems[i].ProjectCategory = GetTranslated(response, $"{prefix}.portfolioItems.{i}.projectCategory", block.PortfolioItems[i].ProjectCategory);
-            block.PortfolioItems[i].ProjectDescription = GetTranslated(response, $"{prefix}.portfolioItems.{i}.projectDescription", block.PortfolioItems[i].ProjectDescription);
-        }
-
-        for (var i = 0; i < block.ContactDetails.Count; i++)
-        {
-            block.ContactDetails[i].Label = GetTranslated(response, $"{prefix}.contactDetails.{i}.label", block.ContactDetails[i].Label);
-            block.ContactDetails[i].Value = GetTranslated(response, $"{prefix}.contactDetails.{i}.value", block.ContactDetails[i].Value);
-        }
-    }
-
-    private static ContentFieldHint GetContentHint(EditorBlock block)
-        => string.Equals(block.Type, "markdown", StringComparison.OrdinalIgnoreCase)
-            ? ContentFieldHint.MarkdownContent
-            : ContentFieldHint.BlockText;
 
     private static string GetTranslatedSlug(TranslateDocumentResponse response, string fallback)
     {
@@ -1089,21 +1100,12 @@ public static class PagesApi
     private static bool CultureEquals(string left, string right)
         => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
-    private static List<EditorBlock>? DeserializeEditorBlockList(string? json)
-    {
-        if (json is null)
-            return null;
-
-        return System.Text.Json.JsonSerializer.Deserialize<List<EditorBlock>>(
-            json, BlockJsonContext.Default.Options);
-    }
-
     // ── Preview handlers (moved from Headless PreviewApi) ──────────────
 
     private static async Task<IResult> PreviewPage(
         long id,
-        IPageContentService pageService,
-        ILoggerFactory loggerFactory,
+        [FromServices] IPageContentService pageService,
+        [FromServices] ILoggerFactory loggerFactory,
         CancellationToken ct)
     {
         var logger = loggerFactory.CreateLogger(typeof(PagesApi));
@@ -1124,22 +1126,115 @@ public static class PagesApi
 
     private static async Task<IResult> PreviewPageFragment(
         [FromBody] PreviewPageFragmentRequest request,
-        CmsBlockHtmlRenderer blockRenderer,
-        ILoggerFactory loggerFactory,
+        [FromServices] ISiteContext siteContext,
+        [FromServices] IPageContentService pageService,
+        [FromServices] IPageContentQueryResolver contentQueryResolver,
+        [FromServices] IPageRendererRegistry rendererRegistry,
+        [FromServices] ILoggerFactory loggerFactory,
         CancellationToken ct)
     {
         var logger = loggerFactory.CreateLogger(typeof(PagesApi));
         try
         {
-            if ((request.Blocks is null || request.Blocks.Count == 0) &&
-                (request.LayoutRegions is null || request.LayoutRegions.Count == 0))
-                return TypedResults.BadRequest(new { error = "Page blocks or layout regions are required." });
+            PageDocument? persistedPage = null;
+            if (request.PageId is { } pageId)
+            {
+                var pageResult = await pageService.LoadAsync(pageId, ct);
+                if (pageResult is not Result<PageDocument?, AeroError>.Ok { Value: not null } loadedPage)
+                {
+                    return TypedResults.NotFound();
+                }
 
-            var html = request.Blocks is { Count: > 0 }
-                ? await blockRenderer.RenderBlocksAsync(EditorBlockMapper.MapBlocks(request.Blocks), cancellationToken: ct)
-                : await blockRenderer.RenderRegionsAsync(request.LayoutRegions ?? [], ct);
+                persistedPage = loadedPage.Value;
+            }
 
-            return TypedResults.Ok(new PreviewPageFragmentResponse(RenderPreviewHtml(html)));
+            var rendererId = PageRendererIds.NormalizeOrDefault(request.RendererId);
+            var rendererResult = rendererRegistry.Resolve(rendererId);
+            if (rendererResult is Result<IPageRenderer>.Failure rendererFailure)
+            {
+                return TypedResults.BadRequest(new { error = DescribeError(rendererFailure.Error) });
+            }
+
+            if (persistedPage is not null
+                && !string.Equals(
+                    PageRendererIds.NormalizeOrDefault(persistedPage.RendererId),
+                    rendererId,
+                    StringComparison.Ordinal))
+            {
+                return TypedResults.Conflict(new ProblemDetails
+                {
+                    Title = "Page renderer conversion is required",
+                    Detail = "The preview renderer must match the persisted page renderer.",
+                    Status = StatusCodes.Status409Conflict
+                });
+            }
+
+            string culture;
+            try
+            {
+                culture = CultureInfo.GetCultureInfo(
+                    string.IsNullOrWhiteSpace(request.Culture)
+                        ? persistedPage?.Culture ?? CultureInfo.CurrentUICulture.Name
+                        : request.Culture).Name;
+            }
+            catch (CultureNotFoundException)
+            {
+                return TypedResults.BadRequest(new { error = "The preview culture is invalid." });
+            }
+
+            if (string.Equals(rendererId, PageRendererIds.AeroComposition, StringComparison.Ordinal)
+                && request.Source is not null)
+            {
+                return TypedResults.BadRequest(
+                    new { error = "Aero composition previews cannot include page source." });
+            }
+
+            var content = request.Content ?? new HtmlPageContent();
+            var contentQueriesResult = await contentQueryResolver.ResolveAsync(
+                siteContext.SiteId,
+                culture,
+                request.Composition?.ContentQueries,
+                includeDrafts: true,
+                ct);
+            if (contentQueriesResult is Result<PageContentQueryResolution>.Failure queryFailure)
+                return TypedResults.BadRequest(new { error = DescribeError(queryFailure.Error) });
+
+            var contentQueries =
+                ((Result<PageContentQueryResolution>.Ok)contentQueriesResult).Value;
+            PageRenderSource? source = request.Source is null
+                ? null
+                : new PageRenderSource(
+                    0,
+                    rendererId,
+                    request.Source,
+                    ComputeSourceHash(request.Source));
+            var pageRenderer = ((Result<IPageRenderer>.Ok)rendererResult).Value;
+            var rendered = await pageRenderer.RenderAsync(
+                new PageRenderRequest(
+                    new PageRenderMetadata(
+                        persistedPage?.Id,
+                        siteContext.SiteId,
+                        rendererId,
+                        request.Title ?? persistedPage?.Title ?? "Preview",
+                        request.Slug ?? persistedPage?.Slug ?? "preview",
+                        request.Path ?? persistedPage?.Path ?? "/preview",
+                        culture),
+                    source,
+                    content,
+                    request.Composition,
+                    ImmutableDictionary<long, int>.Empty,
+                    contentQueries,
+                    IsPreview: true),
+                ct);
+            if (rendered is Result<RenderedPage>.Failure renderFailure)
+                return TypedResults.BadRequest(new { error = DescribeError(renderFailure.Error) });
+
+            var page = ((Result<RenderedPage>.Ok)rendered).Value;
+            var html = string.IsNullOrWhiteSpace(page.CssText)
+                ? page.Markup
+                : $"<style data-aero-page-styles>{page.CssText}</style>{page.Markup}";
+
+            return TypedResults.Ok(new PreviewPageFragmentResponse(html));
         }
         catch (Exception ex)
         {
@@ -1150,38 +1245,36 @@ public static class PagesApi
 
     // ── Preview helpers ─────────────────────────────────────────────────
 
+    private static string ComputeSourceHash(string source)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(source)))
+            .ToLowerInvariant();
+
+    private static string DescribeError(AeroError error) => error switch
+    {
+        AeroError.Validation validation => string.Join("; ", validation.Errors),
+        AeroError.Error value => value.msg,
+        AeroError.Cancelled value => value.msg,
+        AeroError.NotAllowed value => value.msg,
+        AeroError.NotFound value => value.msg,
+        AeroError.Conflict value => value.msg,
+        AeroError.Database value => value.msg,
+        AeroError.Unauthorized value => value.msg,
+        AeroError.Forbidden value => value.msg,
+        AeroError.Timeout value => value.msg,
+        AeroError.InvalidRequest value => value.msg,
+        AeroError.BadRequest value => value.msg,
+        AeroError.Exists value => value.msg,
+        AeroError.NullReferro value => value.msg,
+        AeroError.HttpRequest value => value.msg ?? value.code.ToString(),
+        AeroError.Configuration value => value.msg,
+        _ => "The preview could not be rendered."
+    };
+
     private static string RenderPreviewHtml(IHtmlContent content)
     {
         using var writer = new StringWriter();
         content.WriteTo(writer, HtmlEncoder.Default);
         return writer.ToString();
-    }
-
-    // ── Orleans transport helpers ───────────────────────────────────────
-
-    /// <summary>
-    /// Serializes <see cref="EditorBlock"/> list to JSON for Orleans-safe grain transport.
-    /// Returns null when blocks are omitted (preserve existing), string when blocks are provided.
-    /// Empty list serializes to "[]" (clear blocks).
-    /// </summary>
-    private static string? SerializeEditorBlocks(IReadOnlyList<EditorBlock>? blocks)
-    {
-        if (blocks is null)
-            return null;
-
-        return System.Text.Json.JsonSerializer.Serialize(
-            blocks,
-            BlockJsonContext.Default.Options);
-    }
-
-    private static string? SerializeLayoutRegions(IReadOnlyList<LayoutRegion>? regions)
-    {
-        if (regions is null)
-            return null;
-
-        return System.Text.Json.JsonSerializer.Serialize(
-            regions,
-            BlockJsonContext.Default.Options);
     }
 
     private sealed record AiTranslatePagePlan(
@@ -1195,12 +1288,21 @@ public static class PagesApi
         TranslateDocumentResponse? Response,
         string? Error)
     {
-        public string Culture => Plan.Culture;
+        /// <summary>Gets the target culture from the translation plan.</summary>
+public string Culture => Plan.Culture;
 
-        public static AiTranslatedPagePlan Success(AiTranslatePagePlan plan, TranslateDocumentResponse response)
+        /// <summary>Creates a successful translated-plan result.</summary>
+        /// <param name="plan">The target translation plan.</param>
+        /// <param name="response">The translated document response.</param>
+        /// <returns>A successful result containing the response.</returns>
+public static AiTranslatedPagePlan Success(AiTranslatePagePlan plan, TranslateDocumentResponse response)
             => new(plan, true, response, null);
 
-        public static AiTranslatedPagePlan Failed(AiTranslatePagePlan plan, string error)
+        /// <summary>Creates a failed translated-plan result.</summary>
+        /// <param name="plan">The target translation plan.</param>
+        /// <param name="error">The failure description.</param>
+        /// <returns>A failed result without a translated response.</returns>
+public static AiTranslatedPagePlan Failed(AiTranslatePagePlan plan, string error)
             => new(plan, false, null, error);
     }
 }

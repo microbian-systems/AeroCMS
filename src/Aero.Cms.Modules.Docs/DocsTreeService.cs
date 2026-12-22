@@ -8,19 +8,32 @@ using static Aero.Core.Railway.Prelude;
 
 namespace Aero.Cms.Modules.Docs;
 
+/// <summary>
+/// Implements documentation navigation and hierarchy mutations over an operation-scoped session.
+/// </summary>
+/// <param name="session">The document session used for the operation.</param>
+/// <param name="bus">The message bus used after hierarchy mutations are committed.</param>
+/// <param name="logger">The diagnostic logger.</param>
+/// <remarks>
+/// Site and docs-space identifiers are supplied per call; this service does not authorize them.
+/// Mutations commit before publishing Wolverine notifications, and caught cancellation is returned
+/// as a database failure.
+/// </remarks>
 public sealed class DocsTreeService(
     IDocumentSession session,
     IMessageBus bus,
     ILogger<DocsTreeService> logger) : IDocsTreeService
 {
-    public async Task<Result<IReadOnlyList<DocsSidebarNode>, AeroError>> GetSidebarTreeAsync(
+/// <inheritdoc />
+public async Task<Result<IReadOnlyList<DocsSidebarNode>, AeroError>> GetSidebarTreeAsync(
         long siteId,
         long activeId = 0,
         bool publishedOnly = true,
         CancellationToken ct = default)
         => await GetSidebarTreeAsync(siteId, activeId, publishedOnly, null, ct);
 
-    public async Task<Result<IReadOnlyList<DocsSidebarNode>, AeroError>> GetSidebarTreeAsync(
+/// <inheritdoc />
+public async Task<Result<IReadOnlyList<DocsSidebarNode>, AeroError>> GetSidebarTreeAsync(
         long siteId,
         long activeId,
         bool publishedOnly,
@@ -47,14 +60,16 @@ public sealed class DocsTreeService(
         }
     }
 
-    public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetBreadcrumbsAsync(
+/// <inheritdoc />
+public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetBreadcrumbsAsync(
         long siteId,
         long docId,
         bool publishedOnly = true,
         CancellationToken ct = default)
         => await GetBreadcrumbsAsync(siteId, docId, publishedOnly, null, ct);
 
-    public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetBreadcrumbsAsync(
+/// <inheritdoc />
+public async Task<Result<IReadOnlyList<DocsPage>, AeroError>> GetBreadcrumbsAsync(
         long siteId,
         long docId,
         bool publishedOnly,
@@ -91,10 +106,12 @@ public sealed class DocsTreeService(
         }
     }
 
-    public IReadOnlyList<HeadingItem> ExtractHeadings(string? markdown)
+/// <inheritdoc />
+public IReadOnlyList<HeadingItem> ExtractHeadings(string? markdown)
         => HeadingExtractor.Extract(markdown);
 
-    public async Task<Result<DocsPage, AeroError>> CreateChildSectionAsync(
+/// <inheritdoc />
+public async Task<Result<DocsPage, AeroError>> CreateChildSectionAsync(
         long siteId,
         long spaceId,
         long parentId,
@@ -152,7 +169,8 @@ public sealed class DocsTreeService(
         }
     }
 
-    public async Task<Result<DocsPage, AeroError>> MoveSectionAsync(
+/// <inheritdoc />
+public async Task<Result<DocsPage, AeroError>> MoveSectionAsync(
         long siteId,
         long spaceId,
         long sectionId,
@@ -215,7 +233,8 @@ public sealed class DocsTreeService(
         }
     }
 
-    public async Task<Result<bool, AeroError>> ReorderSiblingsAsync(
+/// <inheritdoc />
+public async Task<Result<bool, AeroError>> ReorderSiblingsAsync(
         long siteId,
         long spaceId,
         long parentId,
@@ -224,13 +243,16 @@ public sealed class DocsTreeService(
     {
         try
         {
-            if (orderedIds.Count == 0)
-                return Ok<bool, AeroError>(true);
-
             var docs = await LoadSiteDocsAsync(siteId, publishedOnly: false, null, ct);
             var parent = docs.FirstOrDefault(doc => doc.Id == parentId);
             if (parent is null || !IsWithinSpace(parent, spaceId, docs))
                 return Fail<bool, AeroError>(AeroError.NotFoundError("Parent section not found in this docs space"));
+
+            if (orderedIds.Count == 0)
+                return Ok<bool, AeroError>(true);
+
+            if (orderedIds.Distinct().Count() != orderedIds.Count)
+                return Fail<bool, AeroError>(AeroError.ValidationError(["Reorder request contains duplicate section identifiers"]));
 
             var siblings = docs
                 .Where(doc => doc.ParentId == parentId)
@@ -267,7 +289,11 @@ public sealed class DocsTreeService(
         }
     }
 
-    private Task<IReadOnlyList<DocsPage>> LoadSiteDocsAsync(long siteId, bool publishedOnly, string? culture, CancellationToken ct)
+    /// <summary>
+    /// Loads the ordered working set used for navigation or hierarchy validation.
+    /// </summary>
+    /// <remarks>A blank culture leaves all cultures in the working set.</remarks>
+    private Task<List<DocsPage>> LoadSiteDocsAsync(long siteId, bool publishedOnly, string? culture, CancellationToken ct)
     {
         var query = session.Query<DocsPage>()
             .Where(doc => doc.SiteId == siteId);
@@ -287,6 +313,9 @@ public sealed class DocsTreeService(
             .ToListAsync(ct);
     }
 
+    /// <summary>
+    /// Canonicalizes a culture, falling back to <c>en-US</c> when parsing fails.
+    /// </summary>
     private static string NormalizeCulture(string? culture)
     {
         try
@@ -299,6 +328,9 @@ public sealed class DocsTreeService(
         }
     }
 
+    /// <summary>
+    /// Recursively projects an ordered parent lookup into sidebar nodes and active-path expansion.
+    /// </summary>
     private static List<DocsSidebarNode> BuildNodes(
         long parentId,
         int depth,
@@ -331,6 +363,10 @@ public sealed class DocsTreeService(
         return nodes;
     }
 
+    /// <summary>
+    /// Walks parent identifiers to determine whether a page is rooted in a docs space.
+    /// </summary>
+    /// <remarks>Missing parent records terminate the walk and produce <see langword="false"/>.</remarks>
     private static bool IsWithinSpace(DocsPage page, long spaceId, IReadOnlyList<DocsPage> docs)
     {
         if (page.Id == spaceId)
@@ -348,6 +384,9 @@ public sealed class DocsTreeService(
         return false;
     }
 
+    /// <summary>
+    /// Walks parent identifiers to determine whether a page descends from an ancestor.
+    /// </summary>
     private static bool IsDescendantOf(DocsPage page, long ancestorId, IReadOnlyList<DocsPage> docs)
     {
         var parentId = page.ParentId;
@@ -362,6 +401,9 @@ public sealed class DocsTreeService(
         return false;
     }
 
+    /// <summary>
+    /// Returns one greater than the maximum sibling order while excluding the moving page.
+    /// </summary>
     private static int NextOrder(long parentId, IReadOnlyList<DocsPage> docs, long excludeId)
         => docs
             .Where(doc => doc.ParentId == parentId && doc.Id != excludeId)
@@ -369,6 +411,13 @@ public sealed class DocsTreeService(
             .DefaultIfEmpty(-1)
             .Max() + 1;
 
+    /// <summary>
+    /// Recursively rewrites descendants whose slug begins with the moved page's old path.
+    /// </summary>
+    /// <remarks>
+    /// Descendants with unrelated slugs are traversed but left unchanged. Changed pages and their
+    /// prior slugs are appended for the caller's shared commit and later event publication.
+    /// </remarks>
     private static void RewriteDescendantSlugs(
         string oldParentSlug,
         string newParentSlug,
@@ -391,6 +440,10 @@ public sealed class DocsTreeService(
         }
     }
 
+    /// <summary>
+    /// Generates a hierarchical slug and appends numeric suffixes until it is unique in the loaded set.
+    /// </summary>
+    /// <remarks>The uniqueness comparison spans the supplied working set, including all loaded cultures.</remarks>
     private static string GenerateUniqueChildSlug(string parentSlug, string title, IReadOnlyList<DocsPage> docs, long? excludeId = null)
     {
         var baseSlug = $"{NormalizeSlug(parentSlug)}/{GenerateSlug(title)}".Trim('/');
@@ -403,17 +456,26 @@ public sealed class DocsTreeService(
         return candidate;
     }
 
+    /// <summary>
+    /// Slugifies each non-empty path segment and rejoins it with forward slashes.
+    /// </summary>
     private static string NormalizeSlug(string value)
         => string.Join('/', value.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(GenerateSlug)
             .Where(part => !string.IsNullOrWhiteSpace(part)));
 
+    /// <summary>
+    /// Returns the final non-empty path segment, or the original value when none exists.
+    /// </summary>
     private static string SlugLeaf(string value)
     {
         var parts = value.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         return parts.Length == 0 ? value : parts[^1];
     }
 
+    /// <summary>
+    /// Lowercases text, replaces non-alphanumeric characters with hyphens, and collapses repeats.
+    /// </summary>
     private static string GenerateSlug(string value)
     {
         var slug = new string(value

@@ -55,7 +55,8 @@ manager/
 # ---------------------------------------------------------------------------
 **/*.md
 !AGENTS.md           # Keep AGENTS.md if referenced at build time
-docs/
+docs/*
+!docs/manager-assistant-corpus.json
 
 # ---------------------------------------------------------------------------
 # .NET local tooling, NuGet fallback folder
@@ -80,14 +81,16 @@ docs/
 **/secrets.json
 
 # ---------------------------------------------------------------------------
-# Certificates — EXCLUDED from build context
-# (Certs are copied explicitly via Dockerfile COPY instructions, not the wildcard context)
+# Runtime certificate and state material
 # ---------------------------------------------------------------------------
-# Uncomment if certs should NOT be included in the build context:
-# **/*.pfx
-# **/*.key
-# **/*.crt
-# **/*.pem
+**/.aero/
+**/certs/
+**/keys/
+**/*.pfx
+**/*.p12
+**/*.key
+**/*.crt
+**/*.pem
 
 # ---------------------------------------------------------------------------
 # Test projects & test data

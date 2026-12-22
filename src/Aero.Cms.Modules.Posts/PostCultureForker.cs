@@ -1,13 +1,26 @@
-using Aero.Cms.Abstractions.Blocks;
-using Aero.Cms.Abstractions.Blocks.Common;
 using Aero.Cms.Abstractions.Enums;
 using Aero.Cms.Core.Entities;
 
 namespace Aero.Cms.Modules.Posts;
 
+/// <summary>
+/// Creates a draft culture variant from an existing post without persisting it.
+/// </summary>
 public static class PostCultureForker
 {
-    public static PostDocument Fork(PostDocument source, long targetPostId, string targetCulture, string targetSlug)
+    /// <summary>
+    /// Copies translatable content and editorial relationships into a new draft post.
+    /// </summary>
+    /// <param name="source">The source post whose site and content are copied.</param>
+    /// <param name="targetPostId">The identifier assigned to the returned variant.</param>
+    /// <param name="targetCulture">The target culture to normalize.</param>
+    /// <param name="targetSlug">The target slug; leading and trailing separators are removed.</param>
+    /// <returns>
+    /// An unpersisted draft linked to the source translation group. Audit timestamps and
+    /// publication timestamps are not copied.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="source"/> is <see langword="null"/>.</exception>
+public static PostDocument Fork(PostDocument source, long targetPostId, string targetCulture, string targetSlug)
     {
         ArgumentNullException.ThrowIfNull(source);
 
@@ -26,8 +39,10 @@ public static class PostCultureForker
             Excerpt = source.Excerpt,
             SeoTitle = source.SeoTitle,
             SeoDescription = source.SeoDescription,
+            IncludeInSearch = source.IncludeInSearch,
+            IncludeInPublicAi = source.IncludeInPublicAi,
             PublicationState = ContentPublicationState.Draft,
-            Content = CloneContent(source.Content),
+            MarkdownContent = source.MarkdownContent,
             TagIds = source.TagIds.ToList(),
             CategoryIds = source.CategoryIds.ToList(),
             AuthorId = source.AuthorId,
@@ -36,25 +51,4 @@ public static class PostCultureForker
         };
     }
 
-    private static List<BlockBase> CloneContent(IEnumerable<BlockBase>? content)
-    {
-        if (content is null)
-            return [];
-
-        return content.Select(CloneBlock).ToList();
-    }
-
-    private static BlockBase CloneBlock(BlockBase block)
-    {
-        return block switch
-        {
-            MarkdownBlock markdown => new MarkdownBlock
-            {
-                Id = Snowflake.NewId(),
-                Content = markdown.Content,
-                Order = markdown.Order
-            },
-            _ => block
-        };
-    }
 }

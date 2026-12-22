@@ -1,6 +1,4 @@
 using System.Text.Json;
-using Aero.Cms.Abstractions.Blocks;
-using Aero.Cms.Abstractions.Blocks.Common;
 using Aero.Cms.Abstractions.Enums;
 using Aero.Core.Http;
 using Aero.Cms.Modules.Posts.Parsers;
@@ -9,21 +7,31 @@ using Aero.Services.Images;
 namespace Aero.Cms.Modules.Posts;
 
 /// <summary>
-/// Orchestrates the blog post import pipeline: file parsing, tag resolution,
-/// Pexels image search, slug dedup, and batch persistence.
+/// Defines the blog import pipeline from an encoded upload to persisted post documents.
 /// </summary>
 public interface IPostImportService
 {
     /// <summary>
-    /// Imports blog posts from an uploaded file (Base64-encoded).
+    /// Imports blog posts from a Base64-encoded upload.
     /// </summary>
-    /// <param name="request">The import request with file content and options.</param>
-    /// <param name="ct">Cancellation token.</param>
-    /// <returns>Result with counts of imported, skipped, and errored posts.</returns>
+    /// <param name="request">The encoded file, duplicate policy, and publication options.</param>
+    /// <param name="authorizedSiteId">The selected site that the caller has been authorized to import into.</param>
+    /// <param name="ct">A token used to cancel parsing, image lookup, and persistence.</param>
+    /// <returns>A success with imported, skipped, and per-post error details, or a pipeline failure.</returns>
+    /// <remarks>
+    /// The request's client-supplied site identifier is ignored. All taxonomy, duplicate lookup,
+    /// post, series, and slug operations use <paramref name="authorizedSiteId"/>. Cancellation is
+    /// returned as an <see cref="AeroError"/> failure.
+    /// </remarks>
     Task<Result<ImportBlogResult, AeroError>> ImportAsync(
-        ImportFileRequest request, CancellationToken ct = default);
+        ImportFileRequest request,
+        long authorizedSiteId,
+        CancellationToken ct = default);
 }
 
+/// <summary>
+/// Parses imported files, resolves taxonomy and images, handles duplicate slugs, and commits a batch.
+/// </summary>
 public sealed class PostsImportService : IPostImportService
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -31,7 +39,7 @@ public sealed class PostsImportService : IPostImportService
         PropertyNameCaseInsensitive = true
     };
 
-    private const string PlaceholderImage = "/img/placeholder_1600x500.webp";
+    private const string PlaceholderImage = "/_content/Aero.Cms.UI/img/placeholder_1600x500.webp";
     private const string BlogImportFolder = "blog-import";
     private const int MaxPexelsRetries = 2;
     private const int PexelsConcurrency = 3;
@@ -39,29 +47,51 @@ public sealed class PostsImportService : IPostImportService
     private readonly IEnumerable<IPostImportParser> _parsers;
     private readonly IDocumentSession _session;
     private readonly IPexelsService? _pexels;
-    private readonly ISiteContext _siteContext;
     private readonly ILogger<PostsImportService> _log;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="PostsImportService"/> class.
+    /// </summary>
+    /// <param name="parsers">The parser strategies searched in enumeration order.</param>
+    /// <param name="session">The session used to queue and commit taxonomy, post, and slug changes.</param>
+    /// <param name="pexels">An optional image search service.</param>
+    /// <param name="log">The diagnostic logger.</param>
     public PostsImportService(
         IEnumerable<IPostImportParser> parsers,
         IDocumentSession session,
         IPexelsService? pexels,
-        ISiteContext siteContext,
         ILogger<PostsImportService> log)
     {
         _parsers = parsers;
         _session = session;
         _pexels = pexels;
-        _siteContext = siteContext;
         _log = log;
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Image resolution runs for every parsed candidate before duplicate skipping and is throttled
+    /// to three concurrent Pexels calls. New taxonomy documents, the General series, posts, and slug
+    /// reservations are queued on one session and saved once when at least one post is imported.
+    /// The client-supplied <see cref="ImportFileRequest.SiteId"/> is replaced with the authorized
+    /// site identifier, which is then used for every persistence and lookup operation. Per-post
+    /// processing exceptions are reported without aborting remaining candidates.
+    /// </remarks>
     public async Task<Result<ImportBlogResult, AeroError>> ImportAsync(
-        ImportFileRequest request, CancellationToken ct = default)
+        ImportFileRequest request,
+        long authorizedSiteId,
+        CancellationToken ct = default)
     {
         try
         {
+            if (authorizedSiteId <= 0)
+            {
+                return Prelude.Fail<ImportBlogResult, AeroError>(
+                    AeroError.CreateError("A selected site is required for blog import"));
+            }
+
+            request = request with { SiteId = authorizedSiteId };
+
             // 1. Decode the file
             byte[] fileData;
             try
@@ -102,11 +132,6 @@ public sealed class PostsImportService : IPostImportService
                     AeroError.CreateError("Unexpected parse result"));
             }
 
-            // Fallback: if the client didn't provide a SiteId (e.g. from NoopSiteContext in WASM),
-            // stamp it from the server-side ISiteContext (reads cookie / IAeroSiteSlice).
-            var effectiveSiteId = request.SiteId > 0 ? request.SiteId : _siteContext.SiteId;
-            request = request with { SiteId = effectiveSiteId };
-
             var importablePosts = parseOk.Value;
             if (importablePosts.Count == 0)
             {
@@ -123,11 +148,11 @@ public sealed class PostsImportService : IPostImportService
             }
 
             // 4. Batch resolve tags across all posts
-            var tagMap = await ResolveTagsAsync(importablePosts, ct);
+            var tagMap = await ResolveTagsAsync(importablePosts, authorizedSiteId, ct);
             var generalSeriesId = await EnsureGeneralSeriesIdAsync(request.SiteId, ct);
 
             // 5. Pre-check existing slugs
-            var existingSlugs = await GetExistingSlugsAsync(importablePosts, ct);
+            var existingSlugs = await GetExistingSlugsAsync(importablePosts, authorizedSiteId, ct);
 
             // 6. Determine duplicate behavior
             var behavior = (request.DuplicateBehavior ?? DuplicateSlugBehavior.Skip).ToLowerInvariant();
@@ -192,7 +217,7 @@ public sealed class PostsImportService : IPostImportService
                     if (existingSlug is not null && behavior == DuplicateSlugBehavior.Overwrite)
                     {
                         var existingDoc = await _session.LoadAsync<PostDocument>(existingSlug.OwnerId, ct);
-                        if (existingDoc is not null)
+                        if (existingDoc is not null && existingDoc.SiteId == authorizedSiteId)
                         {
                             // Remove old slug reservation for this owner
                             var oldSlugDoc = await _session.Query<ContentSlugDocument>()
@@ -206,7 +231,7 @@ public sealed class PostsImportService : IPostImportService
                             document = existingDoc;
                             document.Title = post.Title;
                             document.Slug = post.Slug;
-                            document.Content = CreateContentBlocks(post.MarkdownContent);
+                            document.MarkdownContent = post.MarkdownContent;
                             document.ImageUrl = resolvedImageUrl;
                             document.PublicationState = request.PublishImported
                                 ? ContentPublicationState.Published
@@ -219,10 +244,15 @@ public sealed class PostsImportService : IPostImportService
                             if (request.DefaultAuthorId.HasValue)
                                 document.AuthorId = request.DefaultAuthorId;
                         }
-                        else
+                        else if (existingDoc is null)
                         {
                             // Existing slug but no document — treat as new
                             document = CreateNewPost(post, postId, now, resolvedImageUrl, tagMap, request, generalSeriesId);
+                        }
+                        else
+                        {
+                            throw new InvalidOperationException(
+                                "The existing post was not found in the authorized site.");
                         }
                     }
                     else
@@ -289,6 +319,9 @@ public sealed class PostsImportService : IPostImportService
 
     // ─── Helpers ─────────────────────────────────────────────
 
+    /// <summary>
+    /// Maps one import candidate to a new post document without storing it.
+    /// </summary>
     private static PostDocument CreateNewPost(
         ImportablePost post, long postId, DateTimeOffset now,
         string? imageUrl, Dictionary<string, long> tagMap,
@@ -304,7 +337,7 @@ public sealed class PostsImportService : IPostImportService
             Excerpt = post.MarkdownContent.Length > 500
                 ? post.MarkdownContent[..500] + "..."
                 : post.MarkdownContent,
-            Content = CreateContentBlocks(post.MarkdownContent),
+            MarkdownContent = post.MarkdownContent,
             ImageUrl = imageUrl,
             PublicationState = request.PublishImported
                 ? ContentPublicationState.Published
@@ -321,24 +354,14 @@ public sealed class PostsImportService : IPostImportService
         };
     }
 
-    private static List<BlockBase> CreateContentBlocks(string markdown)
-    {
-        if (string.IsNullOrWhiteSpace(markdown))
-            return [];
-
-        return
-        [
-            new MarkdownBlock
-            {
-                Id = Snowflake.NewId(),
-                Content = markdown,
-                Order = 0
-            }
-        ];
-    }
-
+    /// <summary>
+    /// Resolves normalized tag names for the current site and queues missing tag documents.
+    /// </summary>
+    /// <remarks>New tags are not committed by this method.</remarks>
     private async Task<Dictionary<string, long>> ResolveTagsAsync(
-        List<ImportablePost> posts, CancellationToken ct)
+        List<ImportablePost> posts,
+        long siteId,
+        CancellationToken ct)
     {
         // Collect all unique tag strings
         var allTags = posts
@@ -353,7 +376,7 @@ public sealed class PostsImportService : IPostImportService
 
         // Query existing tags
         var existingTags = await _session.Query<Tag>()
-            .Where(t => t.SiteId == _siteContext.SiteId && allTags.Contains(t.Slug))
+            .Where(t => t.SiteId == siteId && allTags.Contains(t.Slug))
             .ToListAsync(ct);
 
         var tagMap = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
@@ -371,7 +394,7 @@ public sealed class PostsImportService : IPostImportService
                     Id = Snowflake.NewId(),
                     Name = tagSlug,  // Use slug as name if no display name available
                     Slug = tagSlug,
-                    SiteId = _siteContext.SiteId
+                    SiteId = siteId
                 };
                 tagMap[tagSlug] = tag.Id;
                 newTags.Add(tag);
@@ -387,6 +410,10 @@ public sealed class PostsImportService : IPostImportService
         return tagMap;
     }
 
+    /// <summary>
+    /// Resolves the site's <c>general</c> series or queues a new one on the current session.
+    /// </summary>
+    /// <remarks>The new series is not committed by this method.</remarks>
     private async Task<long> EnsureGeneralSeriesIdAsync(long siteId, CancellationToken ct)
     {
         var general = await _session.Query<Series>()
@@ -408,8 +435,13 @@ public sealed class PostsImportService : IPostImportService
         return general.Id;
     }
 
+    /// <summary>
+    /// Loads current-site blog-post reservations matching the candidate slugs.
+    /// </summary>
     private async Task<IReadOnlyList<ContentSlugDocument>> GetExistingSlugsAsync(
-        List<ImportablePost> posts, CancellationToken ct)
+        List<ImportablePost> posts,
+        long siteId,
+        CancellationToken ct)
     {
         var slugs = posts
             .Select(p => ContentSlugDocument.Normalize(p.Slug))
@@ -422,12 +454,16 @@ public sealed class PostsImportService : IPostImportService
 
         return await _session.Query<ContentSlugDocument>()
             .Where(s =>
-                s.SiteId == _siteContext.SiteId &&
+                s.SiteId == siteId &&
                 slugs.Contains(s.NormalizedSlug) &&
                 s.OwnerType == ContentSlugOwnerType.BlogPost)
             .ToListAsync(ct);
     }
 
+    /// <summary>
+    /// Selects an imported cover image, a throttled Pexels result, or the local placeholder.
+    /// </summary>
+    /// <remarks>The <paramref name="isOverwrite"/> value does not alter the current selection logic.</remarks>
     private async Task<string?> ResolveImageAsync(
         ImportablePost post, bool isOverwrite,
         SemaphoreSlim semaphore, CancellationToken ct)
@@ -454,6 +490,10 @@ public sealed class PostsImportService : IPostImportService
         return PlaceholderImage;
     }
 
+    /// <summary>
+    /// Searches Pexels up to three times with linear one-second backoff between retryable failures.
+    /// </summary>
+    /// <returns>The first preferred landscape URL, or the placeholder when unavailable.</returns>
     private async Task<string?> SearchPexelsWithRetryAsync(ImportablePost post, CancellationToken ct)
     {
         // Pexels requires a non-empty query

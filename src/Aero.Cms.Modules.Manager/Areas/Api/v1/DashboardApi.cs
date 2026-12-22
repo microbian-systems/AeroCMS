@@ -7,17 +7,24 @@ using Microsoft.AspNetCore.Routing;
 namespace Aero.Cms.Modules.Manager.Areas.Api.v1;
 
 /// <summary>
-/// Admin API for dashboard statistics and activity.
+/// Maps administrative aggregate-count and recent-audit dashboard endpoints.
 /// </summary>
+/// <remarks>
+/// The route group requires the <c>AeroAdmin</c> policy because its counts and activity are
+/// store-wide and do not apply site or tenant filters.
+/// Unexpected exception messages are copied into problem responses after logging.
+/// </remarks>
 public static class DashboardApi
 {
     /// <summary>
-    /// Maps the Dashboard Admin API endpoints.
+    /// Maps the administrative dashboard endpoint group.
     /// </summary>
+    /// <param name="app">The endpoint route builder receiving the group.</param>
     public static void MapDashboardApi(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup($"/{HttpConstants.ApiPrefix}admin/dashboard")
-            .WithTags("Admin - Dashboard");
+            .WithTags("Admin - Dashboard")
+            .RequireAuthorization("AeroAdmin");
 
         group.MapGet("/stats", GetDashboardStats)
             .WithName("GetDashboardStats");
@@ -26,6 +33,10 @@ public static class DashboardApi
             .WithName("GetRecentActivity");
     }
 
+    /// <summary>
+    /// Counts all page and post documents in the session and returns placeholder media and user totals.
+    /// </summary>
+    /// <remarks>No current-site predicate is applied.</remarks>
     private static async Task<IResult> GetDashboardStats(
         [FromServices] IDocumentSession session,
         [FromServices] ILoggerFactory loggerFactory,
@@ -56,6 +67,13 @@ public static class DashboardApi
         }
     }
 
+    /// <summary>
+    /// Returns the newest audit events across the store.
+    /// </summary>
+    /// <remarks>
+    /// Event identifiers are projected as zero because the source contract exposes no identifier.
+    /// The requested count is not clamped, and no current-site or tenant predicate is applied.
+    /// </remarks>
     private static async Task<IResult> GetRecentActivity(
         [FromServices] IDocumentSession session,
         [FromServices] ILoggerFactory loggerFactory,
@@ -65,14 +83,14 @@ public static class DashboardApi
         var logger = loggerFactory.CreateLogger(typeof(DashboardApi));
         try
         {
-            // Assuming AuditEvents are stored as a document type in Marten
+            // Assuming AuditEvents are stored as a document type in AeroDB
             var activities = await session.Query<AuditEvent>()
                 .OrderByDescending(x => x.Timestamp)
                 .Take(count)
                 .ToListAsync(cancellationToken);
 
             var result = activities.Select(a => new RecentActivity(
-                0, // AuditEvent doesn't have an ID in the base record, but Marten usually adds one or uses a property
+                0, // AuditEvent doesn't have an ID in the base record, but AeroDB usually adds one or uses a property
                 a.EventType,
                 a.EntityType,
                 a.EntityId,

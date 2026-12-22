@@ -1,6 +1,5 @@
 using Aero.Actors;
 using Aero.Cms.Abstractions.Actors;
-using Aero.Cms.Abstractions.Blocks;
 using Aero.Cms.Abstractions.Interfaces;
 using Aero.Cms.Abstractions.Models;
 using Aero.Cms.Abstractions.Requests;
@@ -13,18 +12,28 @@ using IRequest = Aero.Core.Commands.IRequest;
 namespace Aero.Cms.Modules.Docs.Grains;
 
 /// <summary>
-/// Orleans grain for docs management — opens sessions from <see cref="IDocumentStore"/>,
-/// manually constructs <see cref="DocsContentService"/> with a <see cref="FixedSiteContext"/>,
-/// and delegates each operation to the service.
-/// Mirrors <see cref="Aero.Cms.Modules.Pages.Grains.AeroPageGrain"/>.
+/// Adapts the documentation actor contracts to operation-scoped document sessions and services.
 /// </summary>
+/// <remarks>
+/// The grain keeps only an in-memory <see cref="DocViewModel"/> state value; page data is persisted
+/// through <see cref="IDocumentStore"/>. Several identifier-based operations resolve a page's site
+/// directly from storage and perform no independent authorization check. Callers must authorize
+/// identifiers before crossing the actor boundary. Service failures are sometimes collapsed to an
+/// empty list by list-returning actor methods.
+/// </remarks>
 public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
 {
     private readonly IDocumentStore _store;
     private readonly IServiceProvider _services;
     private DocViewModel _state = new();
 
-    public AeroDocsGrain(
+    /// <summary>
+    /// Initializes a new instance of the <see cref="AeroDocsGrain"/> class.
+    /// </summary>
+    /// <param name="log">The actor logger passed to the base actor.</param>
+    /// <param name="store">The store used to open operation-scoped sessions.</param>
+    /// <param name="services">The provider used to resolve bus, logger, and optional cache dependencies.</param>
+public AeroDocsGrain(
         ILogger<AeroActor> log,
         IDocumentStore store,
         IServiceProvider services)
@@ -36,15 +45,16 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
 
     // ── Helper: manual construction of DocsContentService ───────────────
 
+    /// <summary>
+    /// Creates a content service fixed to the supplied site and the <c>system</c> audit actor.
+    /// </summary>
     private DocsContentService CreateDocsService(IDocumentSession session, long siteId)
     {
-        var blockService = _services.GetRequiredService<IBlockService>();
         var bus = _services.GetRequiredService<IMessageBus>();
         var logger = _services.GetRequiredService<ILogger<DocsContentService>>();
         var cache = _services.GetService<IFusionCache>();
         return new DocsContentService(
             session,
-            blockService,
             bus,
             new FixedSiteContext(siteId),
             logger,
@@ -52,6 +62,9 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
             cache);
     }
 
+    /// <summary>
+    /// Creates a hierarchy service that shares the operation's document session.
+    /// </summary>
     private DocsTreeService CreateDocsTreeService(IDocumentSession session)
     {
         var bus = _services.GetRequiredService<IMessageBus>();
@@ -61,10 +74,12 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
 
     // ── IHaveState<DocViewModel> ────────────────────────────────────────
 
-    public Task<DocViewModel> GetStateAsync(CancellationToken ct)
+/// <inheritdoc />
+public Task<DocViewModel> GetStateAsync(CancellationToken ct)
         => Task.FromResult(_state);
 
-    public Task UpdateStateAsync(DocViewModel state, CancellationToken ct)
+/// <inheritdoc />
+public Task UpdateStateAsync(DocViewModel state, CancellationToken ct)
     {
         _state = state;
         return Task.CompletedTask;
@@ -73,110 +88,59 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
     // ── ICruddable<DocViewModel, long> ──────────────────────────────────
 
     /// <summary>
-    /// Direct Marten load — no siteId available via <see cref="ICruddable{T,TKey}"/>.
-    /// Same pattern as <see cref="Aero.Cms.Modules.Pages.Grains.AeroPageGrain"/>.
+    /// Loads a page by identifier and returns its view model.
     /// </summary>
-    public async Task<AeroRequestResponse<DocViewModel>> GetByIdAsync(long id, CancellationToken ct)
-    {
-        await using var session = _store.QuerySession();
-        var doc = await session.LoadAsync<DocsPage>(id, ct);
+    /// <param name="id">The page identifier.</param>
+    /// <param name="ct">The token used for the query session.</param>
+    /// <returns>The page response, or a not-found response.</returns>
+    /// <remarks>
+    /// This actor contract provides no site identifier, so the load is not site-scoped and no
+    /// authorization check is performed by the grain.
+    /// </remarks>
+public Task<AeroRequestResponse<DocViewModel>> GetByIdAsync(long id, CancellationToken ct)
+    => Task.FromResult(Fail("A site scope is required to load a doc by identifier"));
 
-        return doc is not null
-            ? Ok(doc.ToViewModel())
-            : NotFound($"Doc {id} not found");
-    }
+public async Task<AeroRequestResponse<DocViewModel>> GetByIdAsync(long id, long siteId, CancellationToken ct)
+{
+    await using var session = await _store.LightweightSessionAsync();
+    var service = CreateDocsService(session, siteId);
+    var result = await service.GetByIdAsync(id, ct);
+    return result is Result<DocsPage?, AeroError>.Ok { Value: not null } ok ? Ok(ok.Value.ToViewModel()) : NotFound($"Doc {id} not found");
+}
 
-    public async Task<AeroRequestResponse<DocViewModel>> GetByIdsAsync(long[] ids, CancellationToken ct)
-    {
-        await using var session = _store.LightweightSession();
-        // ICruddable doesn't provide siteId; the service queries by IDs
-        // without scoping to a site (caller is responsible for auth).
-        var docsService = CreateDocsService(session, siteId: 0);
-        var result = await docsService.GetByIdsAsync(ids, ct);
+    /// <summary>
+    /// Loads a set of identifiers and returns only the first matching view model.
+    /// </summary>
+    /// <param name="ids">The identifiers to query without a site filter.</param>
+    /// <param name="ct">The token used for the lightweight session.</param>
+    /// <returns>The first match, an empty model when no records match, or an error response.</returns>
+    /// <remarks>Callers must authorize every identifier before invoking this cross-site query.</remarks>
+public Task<AeroRequestResponse<DocViewModel>> GetByIdsAsync(long[] ids, CancellationToken ct)
+    => Task.FromResult(Fail("A site scope is required to load docs by identifier"));
 
-        if (result is Result<IReadOnlyList<DocsPage>, AeroError>.Ok ok)
-        {
-            var primary = ok.Value.Count > 0 ? ok.Value[0].ToViewModel() : new DocViewModel();
-            return Ok(primary);
-        }
-        if (result is Result<IReadOnlyList<DocsPage>, AeroError>.Failure fail)
-            return Fail(fail.Error.ToString() ?? "GetByIds failed");
-        return Ok(new DocViewModel());
-    }
+/// <inheritdoc />
+public Task<AeroRequestResponse<DocViewModel>> CreateAsync(IRequest request, CancellationToken ct)
+    => Task.FromResult(Fail("A site-scoped doc save operation is required"));
 
-    public async Task<AeroRequestResponse<DocViewModel>> CreateAsync(IRequest request, CancellationToken ct)
-    {
-        if (request is not CreateDocRequest create)
-            return Fail("Expected CreateDocRequest");
+/// <inheritdoc />
+public Task<AeroRequestResponse<DocViewModel>> UpdateAsync(IRequest request, CancellationToken ct)
+    => Task.FromResult(Fail("A site-scoped doc save operation is required"));
 
-        await using var session = _store.LightweightSession();
-        var docsService = CreateDocsService(session, create.SiteId);
-        var result = await docsService.CreateAsync(create, ct);
-
-        if (result is Result<DocsPage, AeroError>.Ok ok)
-            return Ok(ok.Value.ToViewModel());
-        if (result is Result<DocsPage, AeroError>.Failure fail)
-            return Fail(fail.Error.ToString() ?? "Create failed");
-        return Fail("Unexpected result");
-    }
-
-    public async Task<AeroRequestResponse<DocViewModel>> UpdateAsync(IRequest request, CancellationToken ct)
-    {
-        if (request is not UpdateDocRequest update)
-            return Fail("Expected UpdateDocRequest");
-
-        // Load doc to obtain its SiteId (not present on UpdateDocRequest)
-        await using var loadSession = _store.QuerySession();
-        var doc = await loadSession.LoadAsync<DocsPage>(update.Id, ct);
-
-        if (doc is null)
-            return NotFound($"Doc {update.Id} not found");
-
-        var siteId = doc.SiteId;
-
-        await using var session = _store.LightweightSession();
-        var docsService = CreateDocsService(session, siteId);
-        var result = await docsService.UpdateAsync(update.Id, update, ct);
-
-        if (result is Result<DocsPage, AeroError>.Ok ok)
-            return Ok(ok.Value.ToViewModel());
-        if (result is Result<DocsPage, AeroError>.Failure fail)
-            return Fail(fail.Error.ToString() ?? "Update failed");
-        return Fail("Unexpected result");
-    }
-
-    public async Task<AeroRequestResponse<DocViewModel>> DeleteAsync(IRequest request, CancellationToken ct)
-    {
-        if (request is not DeleteDocRequest delete)
-            return Fail("Expected DeleteDocRequest");
-
-        // Load doc to obtain SiteId and capture the view model
-        await using var loadSession = _store.QuerySession();
-        var doc = await loadSession.LoadAsync<DocsPage>(delete.Id, ct);
-
-        if (doc is null)
-            return NotFound($"Doc {delete.Id} not found");
-
-        var siteId = doc.SiteId;
-        var vm = doc.ToViewModel();
-
-        await using var session = _store.LightweightSession();
-        var docsService = CreateDocsService(session, siteId);
-        var result = await docsService.DeleteAsync(delete.Id, ct);
-
-        if (result is Result<bool, AeroError>.Ok)
-            return Ok(vm);
-        if (result is Result<bool, AeroError>.Failure fail)
-            return Fail(fail.Error.ToString() ?? "Delete failed");
-        return Fail("Unexpected result");
-    }
+/// <inheritdoc />
+public Task<AeroRequestResponse<DocViewModel>> DeleteAsync(IRequest request, CancellationToken ct)
+    => Task.FromResult(Fail("A site-scoped doc delete operation is required"));
 
     // ── ICanFindBySite<DocViewModel, long> ──────────────────────────────
 
-    public async Task<AeroRequestResponse<DocViewModel>> GetBySiteIdAsync(
+/// <inheritdoc />
+/// <remarks>
+/// Paging is applied in memory after loading all site pages, and only the first model from the
+/// selected page is returned. An empty page produces an empty model.
+/// </remarks>
+public async Task<AeroRequestResponse<DocViewModel>> GetBySiteIdAsync(
         long siteId, int page = 1, int rows = 10, CancellationToken ct = default)
     {
-        await using var session = _store.LightweightSession();
+        await using var session = await _store.LightweightSessionAsync();
         var docsService = CreateDocsService(session, siteId);
         var result = await docsService.GetAllAsync(ct);
 
@@ -194,9 +158,11 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
 
     // ── ICanFindBySlug ──────────────────────────────────────────────────
 
-    public Task<AeroRequestResponse<DocViewModel>> GetBySlugAsync(long siteId, string slug, CancellationToken ct)
+/// <inheritdoc />
+public Task<AeroRequestResponse<DocViewModel>> GetBySlugAsync(long siteId, string slug, CancellationToken ct)
         => GetBySlugCoreAsync(siteId, slug, ct);
 
+    /// <inheritdoc />
     Task<AeroRequestResponse<DocViewModel>> ICanFindBySlug<DocViewModel, string>.GetBySlugAsync(
         string siteId, string slug, CancellationToken ct)
     {
@@ -205,10 +171,13 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return Task.FromResult(Fail($"Invalid site ID: {siteId}"));
     }
 
+    /// <summary>
+    /// Performs the site-scoped slug lookup shared by the two actor contract shapes.
+    /// </summary>
     private async Task<AeroRequestResponse<DocViewModel>> GetBySlugCoreAsync(
         long siteId, string slug, CancellationToken ct)
     {
-        await using var session = _store.LightweightSession();
+        await using var session = await _store.LightweightSessionAsync();
         var docsService = CreateDocsService(session, siteId);
         var result = await docsService.GetBySlugAsync(slug, ct);
 
@@ -223,9 +192,11 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
 
     // ── IAeroDocsActor doc-specific methods ───────────────────────────────
 
-    public async Task<List<DocViewModel>> GetAllBySiteAsync(long siteId, CancellationToken ct = default)
+/// <inheritdoc />
+/// <remarks>Service failures are represented as an empty list.</remarks>
+public async Task<List<DocViewModel>> GetAllBySiteAsync(long siteId, CancellationToken ct = default)
     {
-        await using var session = _store.LightweightSession();
+        await using var session = await _store.LightweightSessionAsync();
         var docsService = CreateDocsService(session, siteId);
         var result = await docsService.GetAllAsync(ct);
 
@@ -234,9 +205,14 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return [];
     }
 
-    public async Task<List<DocViewModel>> GetChildrenAsync(long parentId, long siteId, CancellationToken ct = default)
+/// <inheritdoc />
+/// <remarks>
+/// The lookup is site-scoped and uses the actor execution context's current UI culture rather than
+/// an explicit culture parameter. Publication state is not filtered, and failures become an empty list.
+/// </remarks>
+public async Task<List<DocViewModel>> GetChildrenAsync(long parentId, long siteId, CancellationToken ct = default)
     {
-        await using var session = _store.LightweightSession();
+        await using var session = await _store.LightweightSessionAsync();
         var docsService = CreateDocsService(session, siteId);
         var result = await docsService.GetChildrenAsync(parentId, ct);
 
@@ -245,9 +221,11 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return [];
     }
 
-    public async Task<List<DocViewModel>> GetTopLevelCategoriesAsync(long siteId, CancellationToken ct = default)
+/// <inheritdoc />
+/// <remarks>The lookup is not culture- or publication-scoped; failures become an empty list.</remarks>
+public async Task<List<DocViewModel>> GetTopLevelCategoriesAsync(long siteId, CancellationToken ct = default)
     {
-        await using var session = _store.LightweightSession();
+        await using var session = await _store.LightweightSessionAsync();
         var docsService = CreateDocsService(session, siteId);
         var result = await docsService.GetTopLevelCategoriesAsync(ct);
 
@@ -256,10 +234,11 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return [];
     }
 
-    public async Task<AeroRequestResponse<DocViewModel>> SaveAsync(DocViewModel vm, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<AeroRequestResponse<DocViewModel>> SaveAsync(DocViewModel vm, long siteId, CancellationToken ct = default)
     {
-        await using var session = _store.LightweightSession();
-        var docsService = CreateDocsService(session, vm.SiteId);
+        await using var session = await _store.LightweightSessionAsync();
+        var docsService = CreateDocsService(session, siteId);
         var result = await docsService.SaveFromViewModelAsync(vm, ct);
 
         if (result is Result<DocsPage, AeroError>.Ok ok)
@@ -269,14 +248,15 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return Fail("Unexpected result");
     }
 
-    public async Task<List<DocViewModel>> ListCultureVariantsAsync(long id, CancellationToken ct = default)
+/// <inheritdoc />
+/// <remarks>
+/// The source identifier is loaded without an expected-site constraint. A missing record or
+/// service failure is represented as an empty list.
+/// </remarks>
+public async Task<List<DocViewModel>> ListCultureVariantsAsync(long id, long siteId, CancellationToken ct = default)
     {
-        var siteIdResult = await ResolveSiteIdAsync(id, ct);
-        if (siteIdResult is null)
-            return [];
-
-        await using var session = _store.LightweightSession();
-        var docsService = CreateDocsService(session, siteIdResult.Value);
+        await using var session = await _store.LightweightSessionAsync();
+        var docsService = CreateDocsService(session, siteId);
         var result = await docsService.ListCultureVariantsAsync(id, ct);
 
         if (result is Result<IReadOnlyList<DocsPage>, AeroError>.Ok ok)
@@ -284,14 +264,11 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return [];
     }
 
-    public async Task<AeroRequestResponse<DocViewModel>> ForkDocForCultureAsync(long id, string culture, string slug, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<AeroRequestResponse<DocViewModel>> ForkDocForCultureAsync(long id, long siteId, string culture, string slug, CancellationToken ct = default)
     {
-        var siteIdResult = await ResolveSiteIdAsync(id, ct);
-        if (siteIdResult is null)
-            return NotFound($"Doc {id} not found");
-
-        await using var session = _store.LightweightSession();
-        var docsService = CreateDocsService(session, siteIdResult.Value);
+        await using var session = await _store.LightweightSessionAsync();
+        var docsService = CreateDocsService(session, siteId);
         var result = await docsService.ForkToCultureAsync(id, culture, slug, ct);
 
         if (result is Result<DocsPage, AeroError>.Ok ok)
@@ -301,14 +278,11 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return Fail("Unexpected result");
     }
 
-    public async Task<AeroRequestResponse<DocViewModel>> PublishAsync(long id, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<AeroRequestResponse<DocViewModel>> PublishAsync(long id, long siteId, CancellationToken ct = default)
     {
-        var siteIdResult = await ResolveSiteIdAsync(id, ct);
-        if (siteIdResult is null)
-            return NotFound($"Doc {id} not found");
-
-        await using var session = _store.LightweightSession();
-        var docsService = CreateDocsService(session, siteIdResult.Value);
+        await using var session = await _store.LightweightSessionAsync();
+        var docsService = CreateDocsService(session, siteId);
         var result = await docsService.PublishAsync(id, ct);
 
         if (result is Result<DocsPage, AeroError>.Ok ok)
@@ -318,14 +292,11 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return Fail("Unexpected result");
     }
 
-    public async Task<AeroRequestResponse<DocViewModel>> UnpublishAsync(long id, CancellationToken ct = default)
+/// <inheritdoc />
+public async Task<AeroRequestResponse<DocViewModel>> UnpublishAsync(long id, long siteId, CancellationToken ct = default)
     {
-        var siteIdResult = await ResolveSiteIdAsync(id, ct);
-        if (siteIdResult is null)
-            return NotFound($"Doc {id} not found");
-
-        await using var session = _store.LightweightSession();
-        var docsService = CreateDocsService(session, siteIdResult.Value);
+        await using var session = await _store.LightweightSessionAsync();
+        var docsService = CreateDocsService(session, siteId);
         var result = await docsService.UnpublishAsync(id, ct);
 
         if (result is Result<DocsPage, AeroError>.Ok ok)
@@ -335,7 +306,8 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return Fail("Unexpected result");
     }
 
-    public async Task<AeroRequestResponse<DocViewModel>> CreateChildSectionAsync(
+/// <inheritdoc />
+public async Task<AeroRequestResponse<DocViewModel>> CreateChildSectionAsync(
         long siteId,
         long spaceId,
         long parentId,
@@ -343,7 +315,7 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         string? summary,
         CancellationToken ct = default)
     {
-        await using var session = _store.LightweightSession();
+        await using var session = await _store.LightweightSessionAsync();
         var treeService = CreateDocsTreeService(session);
         var result = await treeService.CreateChildSectionAsync(siteId, spaceId, parentId, title, summary, ct);
 
@@ -354,7 +326,8 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return Fail("Unexpected result");
     }
 
-    public async Task<AeroRequestResponse<DocViewModel>> MoveSectionAsync(
+/// <inheritdoc />
+public async Task<AeroRequestResponse<DocViewModel>> MoveSectionAsync(
         long siteId,
         long spaceId,
         long sectionId,
@@ -363,7 +336,7 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         bool rewriteSlug,
         CancellationToken ct = default)
     {
-        await using var session = _store.LightweightSession();
+        await using var session = await _store.LightweightSessionAsync();
         var treeService = CreateDocsTreeService(session);
         var result = await treeService.MoveSectionAsync(siteId, spaceId, sectionId, newParentId, order, rewriteSlug, ct);
 
@@ -374,14 +347,15 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return Fail("Unexpected result");
     }
 
-    public async Task<AeroRequestResponse<DocViewModel>> ReorderSectionsAsync(
+/// <inheritdoc />
+public async Task<AeroRequestResponse<DocViewModel>> ReorderSectionsAsync(
         long siteId,
         long spaceId,
         long parentId,
         IReadOnlyList<long> orderedIds,
         CancellationToken ct = default)
     {
-        await using var session = _store.LightweightSession();
+        await using var session = await _store.LightweightSessionAsync();
         var treeService = CreateDocsTreeService(session);
         var result = await treeService.ReorderSiblingsAsync(siteId, spaceId, parentId, orderedIds, ct);
 
@@ -392,29 +366,70 @@ public sealed class AeroDocsGrain : AeroActor, IAeroDocsActor
         return Fail("Unexpected result");
     }
 
-    private async Task<long?> ResolveSiteIdAsync(long id, CancellationToken ct)
+public async Task<AeroRequestResponse<DocViewModel>> DeleteDocAsync(long id, long siteId, CancellationToken ct = default)
+{
+    await using var session = await _store.LightweightSessionAsync();
+    var service = CreateDocsService(session, siteId);
+    var load = await service.GetByIdAsync(id, ct);
+    if (load is not Result<DocsPage?, AeroError>.Ok { Value: not null } found) return NotFound($"Doc {id} not found");
+    var deleted = await service.DeleteAsync(id, ct);
+    return deleted switch
     {
-        await using var loadSession = _store.QuerySession();
-        var doc = await loadSession.LoadAsync<DocsPage>(id, ct);
-        return doc?.SiteId;
-    }
+        Result<bool, AeroError>.Ok => Ok(found.Value.ToViewModel()),
+        Result<bool, AeroError>.Failure { Error: AeroError.Validation validation } =>
+            Validation(validation.Errors),
+        _ => NotFound($"Doc {id} not found")
+    };
+}
 
     // ── AeroRequestResponse helpers ──────────────────────────────────────
 
+    /// <summary>
+    /// Creates a successful actor response with an empty error model.
+    /// </summary>
     private static AeroRequestResponse<DocViewModel> Ok(DocViewModel vm)
         => new(vm, new DocErrorViewModel());
 
+    /// <summary>
+    /// Creates an error response with an empty data model.
+    /// </summary>
     private static AeroRequestResponse<DocViewModel> NotFound(string msg)
         => new(new DocViewModel(), new DocErrorViewModel { Message = msg });
 
+    private static AeroRequestResponse<DocViewModel> Validation(IEnumerable<string> errors)
+    {
+        var validationErrors = errors.ToList();
+        return new(
+            new DocViewModel(),
+            new DocErrorViewModel
+            {
+                Message = validationErrors.FirstOrDefault() ?? "The documentation request is invalid.",
+                Errors = validationErrors
+            });
+    }
+
+    /// <summary>
+    /// Creates an operation-failure response with an empty data model.
+    /// </summary>
     private static AeroRequestResponse<DocViewModel> Fail(string msg)
         => new(new DocViewModel(), new DocErrorViewModel { Message = msg });
 
     // ── FixedSiteContext ─────────────────────────────────────────────────
 
+    /// <summary>
+    /// Supplies an explicit site boundary to manually constructed content services.
+    /// </summary>
+    /// <remarks>The current implementation uses the site identifier as the tenant identifier.</remarks>
     private sealed class FixedSiteContext(long siteId) : ISiteContext
     {
-        public long SiteId { get; } = siteId;
-        public long TenantId { get; } = siteId;
+        /// <summary>
+        /// Gets the fixed site identifier.
+        /// </summary>
+public long SiteId { get; } = siteId;
+
+        /// <summary>
+        /// Gets the tenant identifier, which is equal to <see cref="SiteId"/>.
+        /// </summary>
+public long TenantId { get; } = siteId;
     }
 }

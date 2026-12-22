@@ -1,16 +1,58 @@
 # Aero.Cms Project Guidelines
 
+## GitHub Flow and development sync
+
+- Follow [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-flow)
+  with `main` as the current integration branch. Use a short-lived topic
+  branch for a focused change, test it, review the PR and retire the branch
+  after merge. Avoid long-lived checkpoint branches. Preserve existing work
+  and follow the repository's authorization requirements for each Git action.
+- At the start of work and before integration testing or handoff, check the
+  current branch against its same-named upstream on `origin`. Report any
+  unpublished commits. Integrating a different branch is a separate operation.
+- When consumed from ContractorAI, use its root `scripts/Sync-Submodules.ps1`
+  with `-Module` and `-RequireCurrent` to verify active paths. With sync
+  approval, add `-Apply` to update and rerun affected tests. Fast-forward
+  clean branches only. Report local work, diverged history, detached HEAD
+  or missing tracking without stashing, resetting or switching branches.
+- Leave third-party repositories and forks alone. Do not change parent
+  gitlinks, create commits or push without separate authorization. CI and
+  releases use the recorded revisions. Respect `Directory.Packages.props`
+  wherever central NuGet package management is enabled.
+
+## Submodule ownership and third-party bug fixes
+
+- Verify the original project's ownership before changing a submodule. A fork
+  hosted under `microbian-systems` does not make its third-party upstream code
+  ours. For example, `surrealdb.net`, Wolverine, and Marten are third-party
+  projects even when checked out from our forks.
+- Do not modify third-party submodule code for application features,
+  convenience, speculative refactoring, or upgrades. Read-only inspection is
+  permitted.
+- The only exception is an explicitly approved, legitimate upstream bug fix:
+  reproduce the defect with a failing regression test, verify we are working
+  in a fork of the original repository, make the smallest correction, and
+  verify the regression and relevant existing tests pass. Document the issue,
+  fix, and evidence, and plan to submit a PR to the original upstream project.
+- If ownership, the bug, or fork provenance is uncertain, stop and ask. Do not
+  create a fork or submit a PR without the user's explicit authorization.
+- Owned submodules also require explicit permission for the specific change.
+  Bug-fix approval does not authorize unrelated edits, branch/remote changes,
+  checked-out commit or parent submodule-pointer changes, `.gitmodules` edits,
+  commits, pushes, publication, or adoption into the application.
+
+
 ## Tech Stack
 - **Backend framework**: asp.net core (.net 10)
 - **Service Layer**: Orleans - main services layer
-- **Data persistence**: MartenDB, Postgres
+- **Data persistence**: SurrealDB via AeroDB.Sable document store (embedded SurrealKV or remote ws:// server) — exclusive backend database
 - **Messaging/Workflow**: Wolverine
     - Wolverine FX for event sourcing
 - TickerQ for background jobs
-- **ORM**: Entityframework Core (npgsql)
+- **ORM**: none for backend persistence (document store via AeroDB.Sable); legacy EF Core (npgsql) code has been removed
 - Scalar for API
 - **Patterns**:
-    - Heavy use of the repository pattern (`IGenericMartenRepository<T>` and `GenericMartenRepository<T>`) between MartenDB and database.
+    - Data access goes through AeroDB.Sable `IDocumentSession`/`IDocumentStore` (session.Query / Store / SaveChangesAsync) against SurrealDB.
     - HTMX.NET for server-side interactivity.
 - Open Telemetry using serilog and openobserve (serilog sinkg for openobserve)
 
@@ -34,7 +76,7 @@
 - Entity : IEntity<long>; for database entities
     - IEntity<long> { long Id { get; set; } }
     - using Snowflake to assign IDs (Snowflake.NewId())
-    - This includes MartenDB entities and EF Core entities and aspnet Identity
+    - This includes SableDocument entities (AeroDB.Sable) and aspnet Identity (AeroDB.AspNetIdentity)
 - Use the **Railway Oriented Programming** patterns:
     - `Result<T>`
     - `Option<T>`
@@ -47,13 +89,11 @@
 ## Testing
 - **Unit Testing**: TUnit
 - **GUI Integration Testing**: Microsoft Playwright
-- **Integration Testing Resource**: Investigate using [mysticmind-postgresembed](https://github.com/mysticmind/mysticmind-postgresembed) for embedded Postgres in tests.
+- **Integration Testing Resource**: Use embedded SurrealDB for tests — `SurrealDb.Embedded.InMemory` or `SurrealDb.Embedded.SurrealKv` via AeroDB.Sable.
 - Use Alba for any asp.net core integration testing
 - Use nsubstitute, autofixture and fakeiteasy for mocking (mainly nsubstitute, fakeiteasy when beneficial)
 - Use TUnit for unit testing ()
 - Use nuget pkg bogus for fake data
-- use embedded postgres for testing: 
-    - https://github.com/mysticmind/mysticmind-postgresembed 
 
 
 ## Git Submodules 
@@ -87,7 +127,7 @@
 - Keep module-specific logic inside `Aero.Cms.Modules.[FeatureName]`.
 - Do not introduce unnecessary abstractions.
 - Do not change unrelated logic.
-- Prefer MartenDB for persistence using `GenericMartenRepository` from `Aero/src/Aero.Marten`. Use EF Core (via `GenericEntityFrameworkRepository` from `Aero/src/Aero.EfCore`) only when the domain requires relational access or Identity.
+- Prefer AeroDB.Sable for persistence using `IDocumentSession`/`IDocumentStore` from `AeroDB/src/AeroDB.Sable`. Do not introduce EF Core or Marten for backend persistence.
 
 ## Important Docs
 
@@ -95,6 +135,17 @@ Agents should read relevant docs before generating code.
 
 - `docs/`
 - `./.skills/create-aero-module/SKILL.md`
+
+## Custom Agents
+
+Project-specific agents are defined in `.codex/agents/*.toml`.
+
+Before answering questions about available agents or delegating work:
+
+1. Inventory the agent TOML files.
+2. Use each file's `name`, `description`, and `developer_instructions`.
+3. Select the appropriate named agent instead of treating all sub-agents as generic.
+4. Follow the `orchestrator` workflow for meaningful implementation work.
 
 ## Skills
 

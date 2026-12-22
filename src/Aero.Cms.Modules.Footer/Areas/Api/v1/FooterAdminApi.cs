@@ -12,26 +12,44 @@ using Microsoft.AspNetCore.Routing;
 
 namespace Aero.Cms.Modules.Footer.Areas.Api.v1;
 
+/// <summary>
+/// Maps the minimal API surface for footer administration, culture variants, publication, and history.
+/// </summary>
+/// <remarks>
+/// Authoring and history operations enforce current-site ownership through <see cref="IFooterService"/>.
+/// The route group requires an authenticated principal but does not attach rate-limiting metadata.
+/// </remarks>
 public static class FooterAdminApi
 {
+    /// <summary>
+    /// Maps footer administration endpoints beneath the configured API prefix and <c>admin/footers</c>.
+    /// </summary>
+    /// <param name="app">The endpoint route builder that receives the footer route group.</param>
+    /// <remarks>
+    /// The mapped surface includes list/detail, culture fork, multi-culture AI translation, draft save,
+    /// publish, default selection, archive, and raw event history. AI translation translates selected
+    /// textual fields only, saves drafts without publishing, and can partially succeed across target
+    /// cultures because the per-culture changes are not transactional as a group. Cancellation tokens
+    /// are forwarded by the handlers. Service failures are converted to HTTP problem responses.
+    /// </remarks>
     public static void MapFooterAdminApi(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup($"/{HttpConstants.ApiPrefix}admin/footers")
-            .WithTags("Admin - Footers");
+            .WithTags("Admin - Footers")
+            .RequireAuthorization();
 
-        group.MapGet("/", ListFooters).WithName("ListFooters");
-        group.MapGet("/{id:long}", GetFooterById).WithName("GetFooterById");
-        group.MapGet("/details/{id:long}", GetFooterById).WithName("GetFooterDetailsById");
-        group.MapGet("/{id:long}/translations", ListFooterTranslations).WithName("ListFooterTranslations");
-        group.MapPost("/", CreateFooter).WithName("CreateFooter");
-        group.MapPost("/{id:long}/translations", ForkFooterToCulture).WithName("ForkFooterToCulture");
-        group.MapPost("/{id:long}/ai-translate", TranslateFooterWithAi).WithName("TranslateFooterWithAi");
-        group.MapPut("/{id:long}", SaveDraftCompatibility).WithName("UpdateFooter");
-        group.MapPut("/{id:long}/draft", SaveDraft).WithName("SaveFooterDraft");
-        group.MapPut("/{id:long}/publish", Publish).WithName("PublishFooter");
-        group.MapPut("/{id:long}/default", SetDefault).WithName("SetDefaultFooter");
-        group.MapDelete("/{id:long}", Archive).WithName("ArchiveFooter");
-        group.MapGet("/{id:long}/events", GetEvents).WithName("GetFooterEvents");
+        group.MapGet("/", ListFooters).RequireAuthorization("site:read").WithName("ListFooters");
+        group.MapGet("/{id:long}", GetFooterById).RequireAuthorization("site:read").WithName("GetFooterById");
+        group.MapGet("/details/{id:long}", GetFooterById).RequireAuthorization("site:read").WithName("GetFooterDetailsById");
+        group.MapGet("/{id:long}/translations", ListFooterTranslations).RequireAuthorization("site:read").WithName("ListFooterTranslations");
+        group.MapPost("/", CreateFooter).RequireAuthorization("site:create").WithName("CreateFooter");
+        group.MapPost("/{id:long}/translations", ForkFooterToCulture).RequireAuthorization("site:create").WithName("ForkFooterToCulture");
+        group.MapPost("/{id:long}/ai-translate", TranslateFooterWithAi).RequireAuthorization("site:create", "site:update").WithName("TranslateFooterWithAi");
+        group.MapPut("/{id:long}/draft", SaveDraft).RequireAuthorization("site:update").WithName("SaveFooterDraft");
+        group.MapPut("/{id:long}/publish", Publish).RequireAuthorization("site:update").WithName("PublishFooter");
+        group.MapPut("/{id:long}/default", SetDefault).RequireAuthorization("site:update").WithName("SetDefaultFooter");
+        group.MapDelete("/{id:long}", Archive).RequireAuthorization("site:delete").WithName("ArchiveFooter");
+        group.MapGet("/{id:long}/events", GetEvents).RequireAuthorization("site:read").WithName("GetFooterEvents");
     }
 
     private static async Task<IResult> ListFooters(
@@ -223,22 +241,6 @@ public static class FooterAdminApi
             .ToList()));
     }
 
-    private static async Task<IResult> SaveDraftCompatibility(
-        long id,
-        [FromBody] UpdateFooterRequest request,
-        [FromServices] IFooterService service,
-        [FromServices] IValidator<UpdateFooterRequest> validator,
-        CancellationToken cancellationToken = default)
-    {
-        var current = await service.GetAsync(id, cancellationToken);
-        if (current is Result<FooterDocument, AeroError>.Failure)
-        {
-            return ToProblem(current);
-        }
-
-        return await SaveDraft(id, request, service, validator, expectedVersion: null, expectedRevision: null, cancellationToken);
-    }
-
     private static async Task<IResult> SaveDraft(
         long id,
         [FromBody] UpdateFooterRequest request,
@@ -299,15 +301,25 @@ public static class FooterAdminApi
         return detail is Result<FooterDetail, AeroError>.Ok ok ? TypedResults.Ok(ok.Value) : ToProblem(detail);
     }
 
-    private static async Task<IResult> GetEvents(long id, IQuerySession querySession, CancellationToken cancellationToken)
+    private static async Task<IResult> GetEvents(
+        long id,
+        [FromServices] IFooterService service,
+        [FromServices] IQuerySession querySession,
+        CancellationToken cancellationToken)
     {
-        var events = await querySession.Events.FetchStreamAsync(FooterStreams.Footer(id), token: cancellationToken);
+        var existing = await service.GetAsync(id, cancellationToken);
+        if (existing is Result<FooterDocument, AeroError>.Failure)
+        {
+            return ToProblem(existing);
+        }
+
+        var events = await querySession.Events.FetchStreamAsync(FooterStreams.Footer(id), ct: cancellationToken);
         var history = events.Select(e => new FooterEventItem(
             e.Version,
             e.EventType.Name,
             e.Timestamp,
-            e.StreamKey ?? FooterStreams.Footer(id),
-            e.IsArchived)).ToList();
+            e.StreamId.Value ?? FooterStreams.Footer(id),
+            e.Data is FooterArchived)).ToList();
 
         return TypedResults.Ok(new FooterEventHistory(id, history.Count, history));
     }
@@ -543,8 +555,22 @@ public static class FooterAdminApi
             : TypedResults.Problem("Unexpected footer API result.");
 }
 
+/// <summary>
+/// Describes one event returned by the footer event-history endpoint.
+/// </summary>
+/// <param name="Version">The event's version in the stream.</param>
+/// <param name="EventType">The runtime event type name.</param>
+/// <param name="Timestamp">The event timestamp reported by the event store.</param>
+/// <param name="StreamKey">The footer event-stream key.</param>
+/// <param name="IsArchived">Whether the event is a <see cref="FooterArchived"/> event.</param>
 public sealed record FooterEventItem(long Version, string EventType, DateTimeOffset Timestamp, string StreamKey, bool IsArchived);
 
+/// <summary>
+/// Contains the complete event-history response for a footer stream.
+/// </summary>
+/// <param name="FooterId">The requested footer identifier.</param>
+/// <param name="TotalEvents">The number of events returned.</param>
+/// <param name="Events">The stream events in the order returned by the store.</param>
 public sealed record FooterEventHistory(long FooterId, int TotalEvents, IReadOnlyList<FooterEventItem> Events);
 
 internal sealed record AiTranslateFooterPlan(
@@ -557,11 +583,20 @@ internal sealed record AiTranslatedFooterPlan(
     TranslateDocumentResponse? Response,
     string? Error)
 {
+    /// <summary>Gets the target culture from the translation plan.</summary>
     public string Culture => Plan.Culture;
 
+    /// <summary>Creates a successful per-culture translation result.</summary>
+    /// <param name="plan">The source plan and any existing culture variant.</param>
+    /// <param name="response">The translated text response.</param>
+    /// <returns>A successful plan result.</returns>
     public static AiTranslatedFooterPlan Success(AiTranslateFooterPlan plan, TranslateDocumentResponse response)
         => new(plan, true, response, null);
 
+    /// <summary>Creates a failed per-culture translation result without a translated response.</summary>
+    /// <param name="plan">The source plan and any existing culture variant.</param>
+    /// <param name="error">The failure description returned to the aggregate handler.</param>
+    /// <returns>A failed plan result.</returns>
     public static AiTranslatedFooterPlan Failed(AiTranslateFooterPlan plan, string error)
         => new(plan, false, null, error);
 }
