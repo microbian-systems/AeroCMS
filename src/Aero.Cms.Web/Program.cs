@@ -48,6 +48,8 @@ await builder
 builder.Services.AddAeroCommerceClient();
 
 var app = builder.Build();
+app.Logger.LogInformation("Starting AeroCMS {Version} ({Revision})",
+    AppContext.GetData("Microbians.Version"), AppContext.GetData("Microbians.Revision"));
 
 app.UseAeroCms();
 app.MapAeroCms();
