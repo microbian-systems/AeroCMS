@@ -17,8 +17,8 @@ if ($Tag) {
     $head = git -C "$PSScriptRoot/.." rev-parse HEAD
     $tagCommit = git -C "$PSScriptRoot/.." rev-parse --verify "refs/tags/$Tag^{commit}"
     if ($LASTEXITCODE -or !$head -or $tagCommit -cne $head) { throw 'Release tag must identify HEAD.' }
-    git -C "$PSScriptRoot/.." merge-base --is-ancestor HEAD refs/remotes/origin/develop
-    if ($LASTEXITCODE) { throw 'Only commits on develop can be released.' }
+    git -C "$PSScriptRoot/.." merge-base --is-ancestor HEAD refs/remotes/origin/main
+    if ($LASTEXITCODE) { throw 'Only commits on main can be released.' }
 }
 $version = if ($Preview) {
     if (!$env:GITHUB_RUN_ID -or !$env:GITHUB_RUN_ATTEMPT) { throw 'Missing CI run identity.' }

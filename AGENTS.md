@@ -3,7 +3,7 @@
 ## GitHub Flow and development sync
 
 - Follow [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-flow)
-  with `develop` as the current integration branch. Use a short-lived topic
+  with `main` as the current integration branch. Use a short-lived topic
   branch for a focused change, test it, review the PR and retire the branch
   after merge. Avoid long-lived checkpoint branches. Preserve existing work
   and follow the repository's authorization requirements for each Git action.
